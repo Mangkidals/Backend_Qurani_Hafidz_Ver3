@@ -1,0 +1,229 @@
+# ============================================================
+# QURANI HAFIDZ BACKEND - REQUIREMENTS (CPU ONLY)
+# Python 3.12.10
+# Windows/Ubuntu Compatible
+# NO GPU/CUDA Required
+# Generated: 2025-11-18
+# ============================================================
+
+# ============================================================
+# IMPORTANT: Install PyTorch CPU version FIRST before using this file!
+# Run: pip install torch==2.6.0 torchvision==0.21.0 torchaudio==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+# ============================================================
+
+# Core Web Framework
+fastapi==0.109.0
+uvicorn==0.27.0
+starlette==0.35.1
+python-multipart==0.0.9
+httptools==0.7.1
+watchfiles==1.1.0
+websockets==12.0
+
+# HTTP Client & Async
+httpx==0.26.0
+httpcore==1.0.9
+h11==0.16.0
+h2==4.3.0
+hpack==4.1.0
+hyperframe==6.1.0
+anyio==4.11.0
+sniffio==1.3.1
+
+# Supabase Integration
+supabase==2.22.0
+supabase-auth==2.22.0
+supabase-functions==2.22.0
+storage3==2.22.0
+postgrest==2.22.0
+realtime==2.22.0
+
+# NOTE: PyTorch installed separately with CPU-only version
+# torch==2.6.0 (CPU)
+# torchaudio==2.6.0 (CPU)
+# torchvision==0.21.0 (CPU)
+
+# HuggingFace Transformers (Whisper Model)
+transformers==4.36.0
+tokenizers==0.15.2
+huggingface-hub==0.35.3
+safetensors==0.6.2
+accelerate==1.10.1
+
+# Audio Processing & Enhancement
+librosa==0.10.1
+soundfile==0.12.1
+audioread==3.0.1
+audiomentations==0.43.1
+noisereduce==3.0.3
+pyloudnorm==0.1.1
+pydub==0.25.1
+webrtcvad==2.0.10
+soxr==0.5.0.post1
+pyrubberband==0.4.0
+python-stretch==0.3.1
+
+# Tajweed & Makharij Analysis
+praat-parselmouth==0.4.6
+
+# Scientific Computing
+numpy==2.3.3
+scipy==1.16.2
+scikit-learn==1.7.2
+numba==0.62.1
+llvmlite==0.45.1
+
+# Numpy Utilities
+numpy-minmax==0.5.0
+numpy-rms==0.6.0
+
+# Visualization (Optional - for debugging)
+matplotlib==3.10.7
+pillow==11.0.0
+
+# Data Validation & Parsing
+pydantic==2.12.0
+pydantic_core==2.41.1
+python-dateutil==2.9.0.post0
+
+# Authentication & Security
+PyJWT==2.10.1
+cryptography==46.0.2
+
+# Configuration Management
+python-dotenv==1.0.1
+PyYAML==6.0.3
+
+# Utilities
+click==8.3.0
+colorama==0.4.6
+tqdm==4.67.1
+regex==2025.9.18
+requests==2.32.5
+filelock==3.13.1
+packaging==25.0
+psutil==7.1.0
+
+# Template Engine
+Jinja2==3.1.4
+MarkupSafe==2.1.5
+
+# Data Structures & Processing
+joblib==1.5.2
+msgpack==1.1.2
+multidict==6.7.0
+yarl==1.22.0
+propcache==0.4.1
+
+# Graph/Network (Dependencies)
+networkx==3.3
+sympy==1.13.1
+mpmath==1.3.0
+
+# Plotting Dependencies
+contourpy==1.3.3
+cycler==0.12.1
+fonttools==4.60.1
+kiwisolver==1.4.9
+pyparsing==3.2.5
+
+# Type Checking & Validation
+annotated-types==0.7.0
+typing_extensions==4.15.0
+typing-inspection==0.4.2
+StrEnum==0.4.15
+
+# System/Platform
+platformdirs==4.5.0
+certifi==2025.10.5
+charset-normalizer==3.4.3
+idna==3.11
+urllib3==2.5.0
+cffi==2.0.0
+pycparser==2.23
+
+# Lazy Loading
+lazy_loader==0.4
+pooch==1.8.2
+
+# Deprecation Warnings
+deprecation==2.1.0
+decorator==5.2.1
+
+# Threading
+threadpoolctl==3.6.0
+
+# Misc
+future==1.0.0
+six==1.17.0
+setuptools==70.2.0
+fsspec==2024.6.1
+
+# Dev Tools (Optional)
+git-filter-repo==2.47.0
+
+# ============================================================
+# INSTALLATION INSTRUCTIONS (CPU-ONLY):
+# ============================================================
+# 
+# STEP 1: Create and activate virtual environment
+# -----------------------------------------------
+# Windows:
+#   python -m venv venv
+#   venv\Scripts\activate
+#
+# Linux/Ubuntu:
+#   python3 -m venv venv
+#   source venv/bin/activate
+#
+# STEP 2: Upgrade pip
+# --------------------
+#   python -m pip install --upgrade pip
+#
+# STEP 3: Install PyTorch CPU version FIRST
+# ------------------------------------------
+#   pip install torch==2.6.0 torchvision==0.21.0 torchaudio==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+#
+# STEP 4: Install other dependencies
+# -----------------------------------
+#   pip install -r requirements-cpu-312.txt
+#
+# STEP 5: Verify installation
+# ----------------------------
+#   python -c "import torch; print(f'PyTorch Version: {torch.__version__}')"
+#   python -c "import torch; print(f'CUDA Available: {torch.cuda.is_available()}')"
+#   python -c "import transformers; print('Transformers OK')"
+#   python -c "import librosa; print('Audio processing OK')"
+#
+# Expected output:
+#   PyTorch Version: 2.6.0+cpu
+#   CUDA Available: False
+#   Transformers OK
+#   Audio processing OK
+#
+# STEP 6: Download Whisper Model
+# -------------------------------
+# Place the model in: app/whisper-base-ar-quran/
+#
+# STEP 7: Setup .env file
+# ------------------------
+# Create .env file with:
+#   SUPABASE_URL=your_supabase_url
+#   SUPABASE_SERVICE_KEY=your_service_key
+#   MODEL_PATH=D:\path\to\backend_cuda_qurani\app\whisper-base-ar-quran
+#
+# STEP 8: Start backend
+# ----------------------
+#   python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+#
+# ============================================================
+# PERFORMANCE NOTES:
+# ============================================================
+# 
+# - CPU processing is slower than GPU (5-10x)
+# - Recommended for development/testing without GPU
+# - For production, consider using GPU or cloud GPU services
+# - All features work the same, just slower processing
+# - Memory usage is similar to GPU version
+#
+# ============================================================

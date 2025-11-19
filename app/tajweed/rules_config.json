@@ -1,0 +1,179 @@
+{
+  "ghunnah": {
+    "name": "Ghunnah (الغنّة)",
+    "description": "Suara dengung dari hidung",
+    "letters": ["ن", "م"],
+    "conditions": ["dengan tasydid (◌ّ)", "dengan tanwin (◌ً، ◌ٍ، ◌ٌ)"],
+    "duration_ms": {
+      "min": 400,
+      "max": 600,
+      "optimal": 500
+    },
+    "frequency_range_hz": {
+      "min": 200,
+      "max": 500
+    },
+    "examples": [
+      {"text": "إِنَّ", "location": "Surah Al-Fatihah"},
+      {"text": "النَّاسِ", "location": "Surah An-Nas"}
+    ]
+  },
+  
+  "qalqalah": {
+    "name": "Qalqalah (القلقلة)",
+    "description": "Suara memantul/bergema",
+    "letters": ["ق", "ط", "ب", "ج", "د"],
+    "types": {
+      "qalqalah_sughra": {
+        "name": "Qalqalah Kecil",
+        "description": "Di tengah kalimat",
+        "bounce_factor": 0.3
+      },
+      "qalqalah_kubra": {
+        "name": "Qalqalah Besar",
+        "description": "Di akhir ayat (waqaf)",
+        "bounce_factor": 0.6
+      }
+    },
+    "acoustic_signature": "Short burst of energy after letter",
+    "examples": [
+      {"text": "قَدْ", "type": "sughra"},
+      {"text": "وَالْعَصْرِ", "type": "kubra"}
+    ]
+  },
+  
+  "madd": {
+    "name": "Madd (المدّ)",
+    "description": "Perpanjangan suara vokal",
+    "letters": ["ا", "و", "ي"],
+    "types": {
+      "madd_thobi'i": {
+        "name": "Madd Thobi'i (طبيعي)",
+        "description": "Perpanjangan natural (1 harakat)",
+        "duration_ms": {
+          "min": 300,
+          "max": 400,
+          "harakat": 1
+        }
+      },
+      "madd_wajib": {
+        "name": "Madd Wajib Muttashil (واجب متصل)",
+        "description": "Jika diikuti hamzah di kalimat yang sama (2.5 harakat)",
+        "duration_ms": {
+          "min": 600,
+          "max": 800,
+          "harakat": 2.5
+        },
+        "condition": "diikuti hamzah (ء) dalam satu kata"
+      },
+      "madd_jaiz": {
+        "name": "Madd Jaiz Munfashil (جائز منفصل)",
+        "description": "Jika diikuti hamzah di kata berbeda (2 harakat)",
+        "duration_ms": {
+          "min": 500,
+          "max": 700,
+          "harakat": 2
+        },
+        "condition": "diikuti hamzah (ء) di kata berbeda"
+      },
+      "madd_lazim": {
+        "name": "Madd Lazim (لازم)",
+        "description": "Jika diikuti tasydid atau sukun asli (3 harakat)",
+        "duration_ms": {
+          "min": 900,
+          "max": 1200,
+          "harakat": 3
+        }
+      },
+      "madd_lin": {
+        "name": "Madd Lin (لين)",
+        "description": "Waw/Ya sukun setelah fathah",
+        "duration_ms": {
+          "min": 300,
+          "max": 500,
+          "harakat": 1
+        }
+      }
+    },
+    "examples": [
+      {"text": "قَالَ", "type": "thobi'i"},
+      {"text": "جَاءَ", "type": "wajib"},
+      {"text": "يَا أَيُّهَا", "type": "jaiz"}
+    ]
+  },
+  
+  "ikhfa": {
+    "name": "Ikhfa (الإخفاء)",
+    "description": "Menyembunyikan suara nun sukun/tanwin",
+    "trigger": "nun sukun (نْ) atau tanwin (◌ً، ◌ٍ، ◌ٌ)",
+    "letters_after": ["ص", "ذ", "ث", "ك", "ج", "ش", "ق", "س", "د", "ط", "ز", "ف", "ت", "ض", "ظ"],
+    "acoustic_signature": "Nun becomes nasal at place of next letter",
+    "examples": [
+      {"text": "مِنْ شَيْءٍ", "hidden": "ن"},
+      {"text": "مَثَلًا كَلِمَةً", "hidden": "tanwin"}
+    ]
+  },
+  
+  "idgham": {
+    "name": "Idgham (الإدغام)",
+    "description": "Memasukkan nun sukun/tanwin ke huruf berikutnya",
+    "trigger": "nun sukun (نْ) atau tanwin (◌ً، ◌ٍ، ◌ٌ)",
+    "types": {
+      "idgham_bighunnah": {
+        "name": "Idgham dengan Ghunnah",
+        "letters_after": ["ي", "ن", "م", "و"],
+        "ghunnah_duration_ms": 500,
+        "description": "Nun masuk ke huruf berikutnya dengan dengung"
+      },
+      "idgham_bilaghunnah": {
+        "name": "Idgham tanpa Ghunnah",
+        "letters_after": ["ل", "ر"],
+        "description": "Nun masuk ke huruf berikutnya tanpa dengung"
+      }
+    },
+    "examples": [
+      {"text": "مِنْ وَلِيٍّ", "type": "bighunnah"},
+      {"text": "مِنْ رَبِّكَ", "type": "bilaghunnah"}
+    ]
+  },
+  
+  "iqlab": {
+    "name": "Iqlab (الإقلاب)",
+    "description": "Membalik nun sukun/tanwin menjadi mim dengan ghunnah",
+    "trigger": "nun sukun (نْ) atau tanwin (◌ً، ◌ٍ، ◌ٌ)",
+    "letter_after": "ب",
+    "becomes": "mim (م) dengan ghunnah",
+    "duration_ms": 500,
+    "examples": [
+      {"text": "أَنْ بُورِكَ", "nun_becomes": "mim"},
+      {"text": "سَمِيعٌ بَصِيرٌ", "tanwin_becomes": "mim"}
+    ]
+  },
+  
+  "izhar": {
+    "name": "Izhar (الإظهار)",
+    "description": "Membaca nun sukun/tanwin dengan jelas",
+    "trigger": "nun sukun (نْ) atau tanwin (◌ً، ◌ٍ، ◌ٌ)",
+    "letters_after": ["ء", "ه", "ع", "ح", "غ", "خ"],
+    "description_detail": "Huruf-huruf Halqi (dari tenggorokan)",
+    "examples": [
+      {"text": "مِنْ آمَنَ", "clear_nun": true},
+      {"text": "عَلِيمٌ حَكِيمٌ", "clear_tanwin": true}
+    ]
+  },
+  
+  "tafkhim": {
+    "name": "Tafkhim (التفخيم)",
+    "description": "Membaca tebal/keras",
+    "letters": ["ص", "ض", "ط", "ظ", "ق", "غ", "خ"],
+    "also_applies": ["Lam pada lafadz Allah (اللّٰه)", "Ra (ر) dalam kondisi tertentu"],
+    "acoustic_signature": "Lower formants, emphatic pronunciation"
+  },
+  
+  "tarqiq": {
+    "name": "Tarqiq (الترقيق)",
+    "description": "Membaca tipis/ringan",
+    "letters": "Semua huruf selain tafkhim",
+    "acoustic_signature": "Higher formants, light pronunciation"
+  }
+}
