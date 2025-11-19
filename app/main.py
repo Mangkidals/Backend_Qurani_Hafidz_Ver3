@@ -3,12 +3,24 @@ import base64
 import json
 import os
 import time
-from typing import Dict, List
+from typing import Dict, List, Optional
+
+import httpx
+import numpy as np
+import torch
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-import torch
-import numpy as np
 from dotenv import load_dotenv
+
+from .api_models import (
+    LastSessionResponse,
+    MushafPageResponse,
+    RootResponse,
+    StartSessionResponse,
+    WebsocketCatalogResponse,
+    WebsocketChannel,
+)
+from .swagger_docs import get_websocket_catalog, setup_custom_openapi
 from .whisper_service import WhisperService
 from .text_alignment import TextAligner
 from .vad_service import VADService
@@ -132,7 +144,13 @@ async def load_session_from_db(session_id: str) -> Optional[dict]:
         return None
 
 
-@app.get("/api/sessions/last/{user_uuid}")
+@app.get(
+    "/api/sessions/last/{user_uuid}",
+    response_model=LastSessionResponse,
+    tags=["Sessions"],
+    summary="Fetch user's last paused session",
+    description="Returns the latest session with status=paused so the client can resume recitation.",
+)
 async def get_last_paused_session(user_uuid: str):
     """
     Get user's last paused session for resume functionality
@@ -159,23 +177,31 @@ async def get_last_paused_session(user_uuid: str):
                             "position": session.get("position", 0),
                             "verse_status": session.get("data", {}).get("verse_status", {}),
                             "tartib_status": session.get("data", {}).get("tartib_status", {}),
-                            "updated_at": session["updated_at"]
-                        }
+                            "updated_at": session["updated_at"],
+                        },
                     }
-            
+
             return {
                 "success": False,
-                "message": "No paused session found"
+                "session": None,
+                "message": "No paused session found",
             }
-    
+
     except Exception as e:
         return {
             "success": False,
-            "error": str(e)
+            "session": None,
+            "error": str(e),
         }
 
 
-@app.get("/")
+@app.get(
+    "/",
+    response_model=RootResponse,
+    tags=["Health"],
+    summary="Service health and runtime capabilities",
+    description="Returns GPU readiness, loaded Whisper model metadata, and enabled feature flags.",
+)
 async def root():
     gpu_info = {}
     if torch.cuda.is_available():
@@ -215,7 +241,13 @@ async def root():
     }
 
 
-@app.post("/live/start/{surah_id}/{ayah}")
+@app.post(
+    "/live/start/{surah_id}/{ayah}",
+    response_model=StartSessionResponse,
+    tags=["Sessions"],
+    summary="Create a new live recitation session",
+    description="Initializes server-side buffers and returns the sessionId that clients use when opening WebSocket streams.",
+)
 async def start_session(surah_id: int, ayah: int, request: dict):
     """Start new recitation session - compatible with Flutter frontend"""
     session_id = f"session_{hash(str(request))}_{int(time.time())}"
@@ -1549,16 +1581,42 @@ async def websocket_recite(websocket: WebSocket):
 # 📖 MUSHAF SLIDING PAGES HTTP API (Fast loading)
 # ==============================================================================
 
-@app.get("/api/mushaf/page/{page_number}")
+@app.get(
+    "/api/websockets",
+    response_model=WebsocketCatalogResponse,
+    tags=["Streaming"],
+    summary="List documented WebSocket channels",
+    description="Returns the same catalog published under the OpenAPI x-websocket-catalog extension.",
+)
+async def get_websocket_docs():
+    catalog = [WebsocketChannel(**entry) for entry in get_websocket_catalog()]
+    return WebsocketCatalogResponse(catalog=catalog)
+
+
+@app.get(
+    "/api/mushaf/page/{page_number}",
+    response_model=MushafPageResponse,
+    tags=["Mushaf"],
+    summary="Load Mushaf page layout",
+    description="Returns lines and words for a given Mushaf Madinah page (1-604).",
+)
 async def get_mushaf_page_api(page_number: int):
     """
     HTTP API endpoint to get Mushaf page data (faster than WebSocket)
     For Tarteel-like sliding pages
     """
     if page_number < 1 or page_number > 604:
-        return {"error": "Page number must be between 1 and 604"}
-    
+        return {
+            "page": page_number,
+            "total_lines": 0,
+            "lines": [],
+            "error": "Page number must be between 1 and 604",
+        }
+
     page_data = await text_aligner.get_mushaf_page(page_number)
+    page_data.setdefault("page", page_number)
+    page_data.setdefault("lines", [])
+    page_data.setdefault("total_lines", len(page_data["lines"]))
     return page_data
 
 
@@ -1581,6 +1639,9 @@ async def websocket_mushaf(websocket: WebSocket):
     )
     
     await handler.handle()
+
+
+setup_custom_openapi(app)
 
 
 if __name__ == "__main__":
