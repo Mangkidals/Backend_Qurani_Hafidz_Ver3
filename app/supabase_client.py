@@ -33,7 +33,9 @@ class SupabaseClient:
         verse_status: dict = None,
         tartib_status: dict = None,
         tartib_stats: dict = None,
-        user_uuid: str = None,  # 🆕 UUID from auth (for authenticated users)
+        user_uuid: str = None,
+        user_email: str = None,
+        status: str = "completed",  # ✅ NEW: Support paused/completed
     ) -> Optional[dict]:
         """
         Save recitation session to Supabase live_sessions table
@@ -61,10 +63,12 @@ class SupabaseClient:
         
         try:
             async with httpx.AsyncClient() as client:
-                # Prepare payload
+                # ✅ FIX: Use email if available
+                display_user_id = user_email or user_id or "anonymous"
+                
                 payload = {
                     "session_id": session_id,
-                    "user_id": user_id,
+                    "user_id": display_user_id,
                     "surah_id": surah_id,
                     "ayah": ayah,
                     "position": position,
@@ -77,13 +81,12 @@ class SupabaseClient:
                         "tartib_status": tartib_status or {},
                         "tartib_stats": tartib_stats or {}
                     },
-                    "status": "completed"
+                    "status": status  # ✅ Use parameter (paused or completed)
                 }
                 
-                # 🔐 Add user_uuid if authenticated (new column!)
                 if user_uuid:
                     payload["user_uuid"] = user_uuid
-                    print(f"💾 Saving session with authenticated user: {user_uuid}")
+                    print(f"💾 Saving session: {user_email} ({user_uuid})")
                 else:
                     print(f"💾 Saving anonymous session")
                 
@@ -112,7 +115,8 @@ class SupabaseClient:
         self,
         session_id: str,
         transcript: str,
-        is_final: bool = False
+        is_final: bool = False,
+        user_uuid: str = None
     ) -> Optional[dict]:
         """
         Save transcript to transcript_logs table
@@ -122,14 +126,18 @@ class SupabaseClient:
         
         try:
             async with httpx.AsyncClient() as client:
+                payload = {
+                    "session_id": session_id,
+                    "transcript": transcript,
+                    "is_final": is_final
+                }
+                if user_uuid:
+                    payload["user_uuid"] = user_uuid
+                
                 response = await client.post(
                     f"{self.supabase_url}/rest/v1/transcript_logs",
                     headers=self.headers,
-                    json={
-                        "session_id": session_id,
-                        "transcript": transcript,
-                        "is_final": is_final
-                    }
+                    json=payload
                 )
                 
                 if response.status_code in [200, 201]:

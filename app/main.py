@@ -14,6 +14,7 @@ from .text_alignment import TextAligner
 from .vad_service import VADService
 from .supabase_client import SupabaseClient
 from .word_processor import WordProcessor
+from .jwt_validator import extract_user_from_query_params, extract_user_from_message
 
 # Audio Quality & Tajweed Modules
 try:
@@ -107,6 +108,72 @@ class ConnectionManager:
             del self.websocket_sessions[websocket]
 
 manager = ConnectionManager()
+
+async def load_session_from_db(session_id: str) -> Optional[dict]:
+    """
+    Load session from database for resume functionality
+    """
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.get(
+                f"{supabase_client.supabase_url}/rest/v1/live_sessions?session_id=eq.{session_id}&limit=1",
+                headers=supabase_client.headers
+            )
+            
+            if response.status_code == 200:
+                sessions = response.json()
+                if sessions:
+                    return sessions[0]
+            
+            return None
+    
+    except Exception as e:
+        print(f"❌ Error loading session: {e}")
+        return None
+
+
+@app.get("/api/sessions/last/{user_uuid}")
+async def get_last_paused_session(user_uuid: str):
+    """
+    Get user's last paused session for resume functionality
+    Tarteel-style: User can resume from where they left off
+    """
+    try:
+        async with httpx.AsyncClient() as client:
+            # Query last session with status = 'paused'
+            response = await client.get(
+                f"{supabase_client.supabase_url}/rest/v1/live_sessions?user_uuid=eq.{user_uuid}&status=eq.paused&order=updated_at.desc&limit=1",
+                headers=supabase_client.headers
+            )
+            
+            if response.status_code == 200:
+                sessions = response.json()
+                if sessions:
+                    session = sessions[0]
+                    return {
+                        "success": True,
+                        "session": {
+                            "session_id": session["session_id"],
+                            "surah_id": session["surah_id"],
+                            "ayah": session["ayah"],
+                            "position": session.get("position", 0),
+                            "verse_status": session.get("data", {}).get("verse_status", {}),
+                            "tartib_status": session.get("data", {}).get("tartib_status", {}),
+                            "updated_at": session["updated_at"]
+                        }
+                    }
+            
+            return {
+                "success": False,
+                "message": "No paused session found"
+            }
+    
+    except Exception as e:
+        return {
+            "success": False,
+            "error": str(e)
+        }
+
 
 @app.get("/")
 async def root():
@@ -328,7 +395,8 @@ async def process_transcript(websocket: WebSocket, session_id: str, transcript: 
             await supabase_client.save_transcript(
                 session_id=session_id,
                 transcript=transcript,
-                is_final=True
+                is_final=True,
+                user_uuid=session_data.get("user_uuid")
             )
             
     except Exception as e:
@@ -443,19 +511,18 @@ async def finalize_session(websocket: WebSocket, session_id: str):
 async def websocket_recite(websocket: WebSocket):
     await websocket.accept()
     
-    # 🔐 Extract user info from query params (token will be sent by frontend)
+    # 🔐 Extract user info from JWT token
     query_params = websocket.query_params
-    access_token = query_params.get("token", None)
-    user_uuid = None
-    user_email = None
+    user_info = extract_user_from_query_params(query_params)
     
-    # If token provided, extract user info (simplified - no JWT decode for now)
-    if access_token:
-        # For now, we'll get user_uuid from frontend in 'start_recording' message
-        # Token validation can be added later with JWT library
-        print(f"🔐 Token received: {access_token[:20]}... (auth enabled)")
+    if user_info:
+        user_uuid = user_info["user_uuid"]
+        user_email = user_info["email"]
+        print(f"✅ Authenticated: {user_email} ({user_uuid})")
     else:
-        print("⚠️ No token provided - anonymous session")
+        user_uuid = None
+        user_email = None
+        print("⚠️ No valid token - anonymous session")
 
     # Per-connection session state
     session = {
@@ -468,7 +535,7 @@ async def websocket_recite(websocket: WebSocket):
         "tartib_status": {},  # 🎯 TARTIB: Track sequence evaluation (correct/skipped/unread)
         "expected_ayah": 1,  # 🎯 TARTIB: Next expected ayah in sequence (will be updated on start)
         "session_id": f"session_{int(time.time())}",
-        "user_id": "anonymous",  # Legacy text user_id (for backward compatibility)
+        "user_id": user_email or "anonymous",  # ✅ FIX: Use email if available
         "user_uuid": user_uuid,  # 🆕 UUID from auth (for authenticated users)
         "user_email": user_email,  # 🆕 Email from auth
         # 🎯 WINDOWED SEARCH CONFIG
@@ -1092,8 +1159,7 @@ async def websocket_recite(websocket: WebSocket):
             if mtype == "start":
                 try:
                     # 🔐 Extract user info from message (if provided by frontend)
-                    print(f"📥 START message keys: {list(message.keys())}")  # ✅ DEBUG
-                    print(f"📥 START message: {message}")  # ✅ DEBUG (full message)
+                    print(f"📥 START message keys: {list(message.keys())}")
                     
                     if "user_uuid" in message:
                         session["user_uuid"] = message.get("user_uuid")
@@ -1101,10 +1167,60 @@ async def websocket_recite(websocket: WebSocket):
                         print(f"🔐 Authenticated user: {session['user_email']} ({session['user_uuid']})")
                     else:
                         print(f"⚠️ Anonymous session (no user_uuid in message)")
-                        print(f"   Message received: {message}")  # ✅ Show what we got
                     
+                    # 🔄 CHECK FOR RESUME
+                    resume_session_id = message.get("resume_session_id")
+                    
+                    if resume_session_id:
+                        # ✅ RESUME MODE: Load from database
+                        print(f"📂 Attempting to resume session: {resume_session_id}")
+                        
+                        saved_session = await load_session_from_db(resume_session_id)
+                        
+                        if saved_session and saved_session.get("status") == "paused":
+                            # Restore session state
+                            session["surah"] = saved_session["surah_id"]
+                            session["current_ayah"] = saved_session["ayah"]
+                            session["position"] = saved_session.get("position", 0)
+                            
+                            # Restore progress data
+                            session_data = saved_session.get("data", {})
+                            session["verse_status"] = session_data.get("verse_status", {})
+                            session["tartib_status"] = session_data.get("tartib_status", {})
+                            session["expected_ayah"] = session["current_ayah"]
+                            
+                            print(f"✅ Session RESUMED: Surah {session['surah']}, Ayah {session['current_ayah']}")
+                            print(f"   📊 Restored {len(session['verse_status'])} verse statuses")
+                            
+                            # Load verses
+                            session["verses"] = await text_aligner.get_surah_verses(session["surah"]) or []
+                            
+                            # Initialize word processor from resumed position
+                            word_proc = WordProcessor(text_aligner)
+                            await word_proc.load_ayah_words(session["surah"], session["current_ayah"])
+                            word_processor_instances[session["session_id"]] = word_proc
+                            
+                            # Send resume confirmation
+                            await websocket.send_json({
+                                "type": "resumed",
+                                "message": f"Resumed from Surah {session['surah']}, Ayah {session['current_ayah']}",
+                                "surah": session["surah"],
+                                "ayah": session["current_ayah"],
+                                "verse_status": session["verse_status"],
+                                "tartib_status": session["tartib_status"],
+                                "expected_ayah": session["expected_ayah"],
+                                "session_id": session["session_id"]
+                            })
+                            
+                            # Skip rest of start logic (already resumed)
+                            continue
+                        else:
+                            print(f"⚠️ Session {resume_session_id} not found or not paused, starting fresh")
+                    
+                    # 🆕 NEW SESSION MODE: Start from beginning or specific ayah
                     session["surah"] = int(message.get("surah", 36))
-                    # ✅ FIX: Support starting from specific ayah
+                    
+                    # Support starting from specific ayah (for page-based start)
                     starting_ayah = message.get("starting_ayah")
                     if starting_ayah is not None:
                         session["current_ayah"] = int(starting_ayah)
@@ -1268,7 +1384,11 @@ async def websocket_recite(websocket: WebSocket):
                 # Tidak menunggu stop recording, langsung process dan kirim feedback
                 await process_buffer_and_emit_progress()
 
-            elif mtype == "stop":
+            elif mtype == "pause":
+                # ⏸️ PAUSE: User tetap di halaman, bisa resume
+                print(f"⏸️ Session PAUSED by user")
+                
+                # Process pending queue
                 pending_queue = session.get("pending_queue", [])
                 while pending_queue:
                     entry = pending_queue.pop(0)
@@ -1282,18 +1402,82 @@ async def websocket_recite(websocket: WebSocket):
 
                 # Compute accuracy from last alignment
                 acc = text_aligner.calculate_accuracy(session.get("last_alignment", []))
-
                 ayah_number = session.get("current_ayah", 1)
                 
-                # ✅ FIX: ALWAYS update status (no check, always fresh)
-                # Determine ayah status based on accuracy
+                # Determine ayah status
                 status = "matched" if acc.get("matched", 0.0) >= 55.0 else "mismatched"
+                session["verse_status"][ayah_number] = status
+
+                # Tartib statistics
+                tartib_stats = {
+                    "correct": sum(1 for s in session["tartib_status"].values() if s == "correct"),
+                    "skipped": sum(1 for s in session["tartib_status"].values() if s == "skipped"),
+                    "total": len(session["tartib_status"])
+                }
                 
-                # Save to session memory (ALWAYS UPDATE)
+                # Save to Supabase with status "paused"
+                try:
+                    await supabase_client.save_session(
+                        session_id=session.get("session_id", f"session_{int(time.time())}"),
+                        user_id=session.get("user_id", "anonymous"),
+                        surah_id=session.get("surah", 36),
+                        ayah=ayah_number,
+                        matched=acc.get("matched", 0.0),
+                        errors=acc.get("errors", 0.0),
+                        skipped=acc.get("skipped", 0.0),
+                        verse_status=session.get("verse_status", {}),
+                        tartib_status=session.get("tartib_status", {}),
+                        tartib_stats=tartib_stats,
+                        user_uuid=session.get("user_uuid"),
+                        user_email=session.get("user_email"),
+                        status="paused"  # ⬅️ IMPORTANT: Mark as paused
+                    )
+                    print(f"💾 Session saved with status PAUSED (can resume)")
+                except Exception as e:
+                    print(f"⚠️ Failed to save paused session: {e}")
+
+                # Send paused confirmation
+                await websocket.send_json({
+                    "type": "paused",
+                    "message": "Session paused. You can resume anytime.",
+                    "session_id": session["session_id"],
+                    "surah": session["surah"],
+                    "ayah": ayah_number,
+                    "verse_status_map": session["verse_status"],
+                    "tartib_status": session["tartib_status"],
+                    "tartib_stats": tartib_stats
+                })
+                
+                # Close WebSocket (user can resume later)
+                await websocket.close()
+                break
+
+            elif mtype == "stop":
+                # 🛑 STOP/DONE: User keluar halaman, session completed
+                print(f"🛑 Session COMPLETED by user")
+                
+                # Process pending queue
+                pending_queue = session.get("pending_queue", [])
+                while pending_queue:
+                    entry = pending_queue.pop(0)
+                    delay_until = entry.get("delay_until")
+                    if delay_until:
+                        await asyncio.sleep(max(0.0, delay_until - time.time()))
+                    await websocket.send_json(entry["payload"])
+                session["pending_queue"] = []
+                session.setdefault("pending_cooldown", {}).clear()
+                session["silence_since"] = None
+
+                # Compute accuracy from last alignment
+                acc = text_aligner.calculate_accuracy(session.get("last_alignment", []))
+                ayah_number = session.get("current_ayah", 1)
+                
+                # Determine ayah status
+                status = "matched" if acc.get("matched", 0.0) >= 55.0 else "mismatched"
                 session["verse_status"][ayah_number] = status
                 print(f"🔒 STATUS SET: Ayah {ayah_number} = {status} (accuracy: {acc.get('matched', 0.0):.1f}%)")
 
-                # 🎯 TARTIB: Get tartib statistics
+                # Tartib statistics
                 tartib_stats = {
                     "correct": sum(1 for s in session["tartib_status"].values() if s == "correct"),
                     "skipped": sum(1 for s in session["tartib_status"].values() if s == "skipped"),
@@ -1309,12 +1493,12 @@ async def websocket_recite(websocket: WebSocket):
                     "skipped": acc.get("skipped", 0.0),
                     "status": status,
                     "verse_status_map": session["verse_status"],
-                    "tartib_status": session["tartib_status"],  # 🎯 Tartib evaluation results
-                    "tartib_stats": tartib_stats,                # 🎯 Tartib statistics
-                    "expected_ayah": session["expected_ayah"]    # 🎯 Final expected ayah
+                    "tartib_status": session["tartib_status"],
+                    "tartib_stats": tartib_stats,
+                    "expected_ayah": session["expected_ayah"]
                 })
 
-                # Save to Supabase
+                # Save to Supabase with status "completed"
                 try:
                     await supabase_client.save_session(
                         session_id=session.get("session_id", f"session_{int(time.time())}"),
@@ -1325,14 +1509,17 @@ async def websocket_recite(websocket: WebSocket):
                         errors=acc.get("errors", 0.0),
                         skipped=acc.get("skipped", 0.0),
                         verse_status=session.get("verse_status", {}),
-                        tartib_status=session.get("tartib_status", {}),  # 🎯 Save tartib results
-                        tartib_stats=tartib_stats,                        # 🎯 Save tartib statistics
-                        user_uuid=session.get("user_uuid")               # 🔐 Pass authenticated user UUID
+                        tartib_status=session.get("tartib_status", {}),
+                        tartib_stats=tartib_stats,
+                        user_uuid=session.get("user_uuid"),
+                        user_email=session.get("user_email"),
+                        status="completed"  # ⬅️ IMPORTANT: Mark as completed
                     )
+                    print(f"💾 Session saved with status COMPLETED")
                 except Exception as e:
                     print(f"⚠️ Failed to save session: {e}")
 
-                await websocket.send_json({"type": "info", "message": "Recording stopped."})
+                await websocket.send_json({"type": "completed", "message": "Session completed."})
                 await websocket.close()
                 break
 
