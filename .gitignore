@@ -3,4 +3,3 @@
 app/whisper-base-ar-quran/
 __pycache__/
 *.pyc
-.env

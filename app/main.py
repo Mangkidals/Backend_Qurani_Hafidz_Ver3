@@ -27,6 +27,7 @@ from .vad_service import VADService
 from .supabase_client import SupabaseClient
 from .word_processor import WordProcessor
 from .jwt_validator import extract_user_from_query_params, extract_user_from_message
+from .redis_client import redis_client
 
 # Audio Quality & Tajweed Modules
 try:
@@ -145,7 +146,7 @@ async def load_session_from_db(session_id: str) -> Optional[dict]:
 
 
 @app.get(
-    "/api/sessions/last/{user_uuid}",
+    "/api/sessions/last/{user_uuid}",   
     response_model=LastSessionResponse,
     tags=["Sessions"],
     summary="Fetch user's last paused session",
@@ -339,7 +340,6 @@ async def process_audio_binary(websocket: WebSocket, session_id: str, audio_data
         # Convert audio bytes to numpy array
         audio_array = np.frombuffer(audio_data, dtype=np.int16)
         audio_float = audio_array.astype(np.float32) / 32768.0
-        
         # Get session data
         if session_id not in manager.active_connections:
             return
@@ -589,7 +589,34 @@ async def websocket_recite(websocket: WebSocket):
     sample_rate = 16000
     chunk_duration = 1.5  # ⚡ Reduced from 3.0s to 1.5s for faster response
     required_samples = int(sample_rate * chunk_duration)
-    
+
+    # 🔄 Redis Helper
+    def save_session_to_redis(status="active"):
+        """Save current session state to Redis for quick resume"""
+        if not redis_client.is_available():
+            return
+        
+        try:
+            state = {
+                "session_id": session.get("session_id"),
+                "user_uuid": session.get("user_uuid"),
+                "user_email": session.get("user_email"),
+                "surah_id": session.get("surah"),
+                "ayah": session.get("current_ayah"),
+                "expected_ayah": session.get("expected_ayah"),
+                "verse_status": session.get("verse_status", {}),
+                "tartib_status": session.get("tartib_status", {}),
+                "data": {
+                    "verse_status": session.get("verse_status", {}),
+                    "tartib_status": session.get("tartib_status", {})
+                },
+                "status": status,
+                "updated_at": time.time()
+            }
+            redis_client.save_session(session["session_id"], state)
+        except Exception as e:
+            print(f"⚠️ Redis save failed: {e}")
+
     def evaluate_tartib(detected_ayah: int, allow_skip: bool = True) -> dict:
         """
         🎯 Evaluate tartib (sequence order) of recitation
@@ -1072,6 +1099,9 @@ async def websocket_recite(websocket: WebSocket):
         else:
             session["verse_status"][best_ayah] = "mismatched"  # MERAH: Bacaan salah (<55%)
             print(f"🎨 verse_status[{best_ayah}] = MISMATCHED ({matched_pct:.1f}%)")
+        
+        # 💾 Save state to Redis (active)
+        save_session_to_redis("active")
         # ✅ NO GRAY ZONE: Always set status for all ayahs!
         # ✅ NO CHECK: Always update even if exists!
 
@@ -1204,24 +1234,37 @@ async def websocket_recite(websocket: WebSocket):
                     resume_session_id = message.get("resume_session_id")
                     
                     if resume_session_id:
-                        # ✅ RESUME MODE: Load from database
+                        # ✅ RESUME MODE: Try Redis first, then Database
                         print(f"📂 Attempting to resume session: {resume_session_id}")
                         
-                        saved_session = await load_session_from_db(resume_session_id)
+                        # 1. Try Redis
+                        saved_session = redis_client.get_session(resume_session_id)
+                        source = "Redis"
                         
-                        if saved_session and saved_session.get("status") == "paused":
+                        # 2. Fallback to Supabase
+                        if not saved_session:
+                            print(f"⚠️ Session not found in Redis, checking Supabase...")
+                            saved_session = await load_session_from_db(resume_session_id)
+                            source = "Supabase"
+                        
+                        if saved_session:
                             # Restore session state
-                            session["surah"] = saved_session["surah_id"]
-                            session["current_ayah"] = saved_session["ayah"]
+                            session["surah"] = saved_session.get("surah_id") or saved_session.get("surah")
+                            session["current_ayah"] = saved_session.get("ayah") or saved_session.get("current_ayah")
                             session["position"] = saved_session.get("position", 0)
                             
                             # Restore progress data
                             session_data = saved_session.get("data", {})
-                            session["verse_status"] = session_data.get("verse_status", {})
-                            session["tartib_status"] = session_data.get("tartib_status", {})
-                            session["expected_ayah"] = session["current_ayah"]
+                            session["verse_status"] = session_data.get("verse_status", {}) or saved_session.get("verse_status", {})
+                            session["tartib_status"] = session_data.get("tartib_status", {}) or saved_session.get("tartib_status", {})
                             
-                            print(f"✅ Session RESUMED: Surah {session['surah']}, Ayah {session['current_ayah']}")
+                            # If expected_ayah not in saved data, infer it
+                            session["expected_ayah"] = saved_session.get("expected_ayah") or session["current_ayah"]
+                            
+                            # Ensure session_id matches
+                            session["session_id"] = resume_session_id
+                            
+                            print(f"✅ Session RESUMED from {source}: Surah {session['surah']}, Ayah {session['current_ayah']}")
                             print(f"   📊 Restored {len(session['verse_status'])} verse statuses")
                             
                             # Load verses
@@ -1231,6 +1274,9 @@ async def websocket_recite(websocket: WebSocket):
                             word_proc = WordProcessor(text_aligner)
                             await word_proc.load_ayah_words(session["surah"], session["current_ayah"])
                             word_processor_instances[session["session_id"]] = word_proc
+                            
+                            # Save active state to Redis immediately to refresh TTL
+                            save_session_to_redis("active")
                             
                             # Send resume confirmation
                             await websocket.send_json({
@@ -1364,6 +1410,9 @@ async def websocket_recite(websocket: WebSocket):
                     print(f"  📖 Tajweed analysis: {'enabled' if session['enable_tajweed_analysis'] else 'disabled'}")
                     print(f"  🗣️ Makharij analysis: {'enabled' if session['enable_makharij_analysis'] else 'disabled'}")
                 
+                # 💾 Save initial state to Redis
+                save_session_to_redis("active")
+                
                 await websocket.send_json({
                     "type": "started",
                     "surah": session["surah"],
@@ -1419,6 +1468,9 @@ async def websocket_recite(websocket: WebSocket):
             elif mtype == "pause":
                 # ⏸️ PAUSE: User tetap di halaman, bisa resume
                 print(f"⏸️ Session PAUSED by user")
+                
+                # 💾 Save state to Redis (paused)
+                save_session_to_redis("paused")
                 
                 # Process pending queue
                 pending_queue = session.get("pending_queue", [])
@@ -1487,6 +1539,9 @@ async def websocket_recite(websocket: WebSocket):
             elif mtype == "stop":
                 # 🛑 STOP/DONE: User keluar halaman, session completed
                 print(f"🛑 Session COMPLETED by user")
+                
+                # 🗑️ Clear from Redis
+                redis_client.delete_session(session["session_id"])
                 
                 # Process pending queue
                 pending_queue = session.get("pending_queue", [])
