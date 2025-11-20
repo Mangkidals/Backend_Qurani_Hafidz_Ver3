@@ -543,7 +543,7 @@ async def finalize_session(websocket: WebSocket, session_id: str):
 async def websocket_recite(websocket: WebSocket):
     await websocket.accept()
     
-    # 🔐 Extract user info from JWT token
+    # extract user JWT tokne
     query_params = websocket.query_params
     user_info = extract_user_from_query_params(query_params)
     
@@ -554,7 +554,7 @@ async def websocket_recite(websocket: WebSocket):
     else:
         user_uuid = None
         user_email = None
-        print("⚠️ No valid token - anonymous session")
+        print("⚠️ No valid token - anonymous user")
 
     # Per-connection session state
     session = {
