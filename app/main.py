@@ -28,6 +28,7 @@ from .supabase_client import SupabaseClient
 from .word_processor import WordProcessor
 from .jwt_validator import extract_user_from_query_params, extract_user_from_message
 from .redis_client import redis_client
+from .location_parser import Location, LocationParser
 
 # Audio Quality & Tajweed Modules
 try:
@@ -1295,17 +1296,43 @@ async def websocket_recite(websocket: WebSocket):
                         else:
                             print(f"⚠️ Session {resume_session_id} not found or not paused, starting fresh")
                     
-                    # 🆕 NEW SESSION MODE: Start from beginning or specific ayah
-                    session["surah"] = int(message.get("surah", 36))
+                    # 🆕 NEW SESSION MODE: Parse location format
+                    location = None
                     
-                    # Support starting from specific ayah (for page-based start)
-                    starting_ayah = message.get("starting_ayah")
-                    if starting_ayah is not None:
-                        session["current_ayah"] = int(starting_ayah)
-                        print(f"📍 Starting from ayah {starting_ayah} (page-specific start)")
-                    else:
-                        session["current_ayah"] = 1
-                        print(f"📍 Starting from beginning (ayah 1)")
+                    # Try to parse location format (surah:ayah:word)
+                    if "location" in message:
+                        location = LocationParser.parse(message["location"])
+                        if not location:
+                            await websocket.send_json({
+                                "type": "error",
+                                "message": f"Invalid location format: {message['location']}"
+                            })
+                            continue
+                        print(f"🎯 Parsed location: {location}")
+                    
+                    # Try to parse from separate fields
+                    elif "surah" in message or "ayah" in message or "word" in message:
+                        location = LocationParser.parse({
+                            "surah": message.get("surah"),
+                            "ayah": message.get("ayah", message.get("starting_ayah")),
+                            "word": message.get("word", message.get("position", 0))
+                        })
+                        if location:
+                            print(f"🎯 Parsed from components: {location}")
+                    
+                    # Fallback to default
+                    if not location:
+                        location = Location.from_components(surah=36, ayah=1, word=0)
+                        print(f"⚠️ No location provided, using default: {location}")
+                    
+                    # Set session from location
+                    session["surah"] = location.surah
+                    session["current_ayah"] = location.ayah
+                    session["word"] = location.word
+                    session["position"] = location.word  # Keep both for compatibility
+                    
+                    print(f"📍 Starting at location: {location}")
+                    print(f"   Surah {location.surah}, Ayah {location.ayah}, Word {location.word}")
                     
                     session["audio_buffer"] = []
                     
@@ -1325,11 +1352,20 @@ async def websocket_recite(websocket: WebSocket):
                     # 📝 Initialize word processor for per-word processing
                     print(f"📝 Initializing word processor...")
                     word_proc = WordProcessor(text_aligner)
-                    # ✅ FIX: Load starting ayah (not always 1)
-                    starting_ayah = session["current_ayah"]
-                    await word_proc.load_ayah_words(session["surah"], starting_ayah)
+                    await word_proc.load_ayah_words(session["surah"], location.ayah)
+                    
+                    # ✅ NEW: Set starting word position (1-based)
+                    if location.word > 0:
+                        # Database uses 1-based indexing, WordProcessor uses 0-based internally
+                        word_proc.current_word_index = location.word - 1
+                        print(f"   ⏩ Starting from word {location.word} (index {word_proc.current_word_index})")
+                        print(f"   ⏭️  Skipping first {location.word - 1} words")
+                    else:
+                        word_proc.current_word_index = 0
+                        print(f"   📍 Starting from beginning of ayah")
+                    
                     word_processor_instances[session["session_id"]] = word_proc
-                    print(f"✅ [WordProcessor] Initialized for session {session['session_id']} starting at ayah {starting_ayah}")
+                    print(f"✅ [WordProcessor] Initialized for session {session['session_id']} at {location}")
                     
                 except Exception as e:
                     print(f"❌ ERROR during start: {e}")
@@ -1413,10 +1449,20 @@ async def websocket_recite(websocket: WebSocket):
                 # 💾 Save initial state to Redis
                 save_session_to_redis("active")
                 
+                # Build location string
+                current_location = Location.from_components(
+                    session["surah"],
+                    session["current_ayah"],
+                    session.get("word", 0)
+                )
+                
                 await websocket.send_json({
                     "type": "started",
+                    "location": str(current_location),  # ✅ NEW: Location format surah:ayah:word
                     "surah": session["surah"],
-                    "message": "Recording started. Send audio chunks as base64 via type=audio",
+                    "ayah": session["current_ayah"],
+                    "word": session.get("word", 0),
+                    "message": f"Recording started at {current_location}",
                     "expected_ayah": session["current_ayah"],  # ✅ FIX: Send actual starting ayah
                     "session_id": session["session_id"],  # ✅ Send session ID for recovery
                     "features": {
