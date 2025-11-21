@@ -854,7 +854,17 @@ async def websocket_recite(websocket: WebSocket):
                 completed_ayah = word_proc.current_ayah  # ✅ Save before update!
                 next_ayah = completed_ayah + 1
                 
+                # ✅ CRITICAL FIX: Verify sequential progression
+                expected_ayah = session.get("expected_ayah", 1)
+                if next_ayah != expected_ayah + 1:
+                    print(f"⚠️ WARNING: next_ayah ({next_ayah}) != expected+1 ({expected_ayah+1})")
+                
                 print(f"✅ Ayah {completed_ayah} COMPLETE! Loading next ayah {next_ayah}...")
+                
+                # ✅ Update session state BEFORE loading next ayah
+                session["current_ayah"] = next_ayah
+                session["expected_ayah"] = next_ayah
+                session["position"] = 0  # Reset position for new ayah
                 
                 # Load ayah berikutnya
                 await word_proc.load_ayah_words(session["surah"], next_ayah)
@@ -866,6 +876,18 @@ async def websocket_recite(websocket: WebSocket):
                     "ayah": completed_ayah,  # ✅ Use saved value!
                     "next_ayah": next_ayah
                 })
+                
+                # ✅ CRITICAL: SKIP ayah-level alignment system
+                # Word processor already handled ayah progression
+                print(f"🚫 EARLY RETURN: Skipping ayah-level alignment (word processor controls progression)")
+                consume_buffer(slice_end)
+                
+                # ✅ CLEAR alignment system state to prevent interference
+                session["alignment_attempts"] = 0
+                session["alignment_score"] = 0.0
+                session["alignment_warmedup"] = False
+                
+                return  # ✅ EXIT IMMEDIATELY - DO NOT run ayah-level code below!
         else:
             print("⚠️ WordProcessor not initialized for this session")
         
@@ -1049,21 +1071,35 @@ async def websocket_recite(websocket: WebSocket):
         else:
             if pending and pending.get("ayah") == best_ayah:
                 improvement = best_score - pending.get("best_score", 0.0)
-                if improvement < delta and pending.get("count", 1) < patience and best_score < (min_confidence + delta):
+                warmup_attempts = pending.get("warmup_attempts", 0)
+                max_warmup_attempts = session.get("max_warmup_attempts", 5)  # ✅ NEW
+                
+                # ✅ FIX: Force emit after max attempts
+                if warmup_attempts >= max_warmup_attempts:
+                    print(f"✅ Warm-up complete after {warmup_attempts} attempts (score {best_score:.2f}) - forcing emit")
+                    session["alignment_pending"] = None
+                    allow_emit = True
+                elif improvement < delta and pending.get("count", 1) < patience and best_score < (min_confidence + delta):
                     pending["count"] = pending.get("count", 1) + 1
                     pending["best_score"] = max(pending.get("best_score", 0.0), best_score)
+                    pending["warmup_attempts"] = warmup_attempts + 1  # ✅ NEW
                     session["alignment_pending"] = pending
-                    print(f"⏳ Alignment pending for ayah {best_ayah} (Δ={improvement:.3f}, {pending['count']}/{patience})")
+                    print(f"⏳ Alignment pending for ayah {best_ayah} (Δ={improvement:.3f}, {pending['count']}/{patience}, attempts={warmup_attempts + 1}/{max_warmup_attempts})")
                     consume_buffer(max(1, min(slice_end // 4, required_samples // 2)))
                     return
-                pending["best_score"] = max(pending.get("best_score", 0.0), best_score)
-                session["alignment_pending"] = pending
+                else:
+                    pending["best_score"] = max(pending.get("best_score", 0.0), best_score)
+                    session["alignment_pending"] = None
             else:
-                session["alignment_pending"] = {"ayah": best_ayah, "best_score": best_score, "count": 1}
-                if best_score < (min_confidence + delta):
-                    print(f"⏳ Alignment warm-up for ayah {best_ayah} (score {best_score:.2f})")
+                max_warmup_attempts = session.get("max_warmup_attempts", 5)  # ✅ NEW
+                session["alignment_pending"] = {"ayah": best_ayah, "best_score": best_score, "count": 1, "warmup_attempts": 1}
+                if best_score < min_confidence:  # ✅ FIX: Only if very low
+                    print(f"⏳ Alignment warm-up for ayah {best_ayah} (score {best_score:.2f}, attempt 1/{max_warmup_attempts})")
                     consume_buffer(max(1, min(slice_end // 4, required_samples // 2)))
                     allow_emit = False
+                else:
+                    print(f"✅ Score acceptable ({best_score:.2f}), skipping warm-up")
+                    session["alignment_pending"] = None
         if allow_emit:
             last_time = pending_latest.get(best_ayah)
             now = time.time()
@@ -1252,7 +1288,11 @@ async def websocket_recite(websocket: WebSocket):
                             # Restore session state
                             session["surah"] = saved_session.get("surah_id") or saved_session.get("surah")
                             session["current_ayah"] = saved_session.get("ayah") or saved_session.get("current_ayah")
-                            session["position"] = saved_session.get("position", 0)
+                            
+                            # ✅ Get position from message (frontend) or saved session
+                            resume_position = message.get("position")
+                            saved_position = saved_session.get("position", 0)
+                            session["position"] = resume_position if resume_position is not None else saved_position
                             
                             # Restore progress data
                             session_data = saved_session.get("data", {})
@@ -1265,15 +1305,24 @@ async def websocket_recite(websocket: WebSocket):
                             # Ensure session_id matches
                             session["session_id"] = resume_session_id
                             
-                            print(f"✅ Session RESUMED from {source}: Surah {session['surah']}, Ayah {session['current_ayah']}")
+                            print(f"✅ Session RESUMED from {source}: Surah {session['surah']}, Ayah {session['current_ayah']}, Position {session['position']}")
                             print(f"   📊 Restored {len(session['verse_status'])} verse statuses")
                             
                             # Load verses
                             session["verses"] = await text_aligner.get_surah_verses(session["surah"]) or []
                             
-                            # Initialize word processor from resumed position
+                            # ✅ Initialize word processor from resumed position
                             word_proc = WordProcessor(text_aligner)
                             await word_proc.load_ayah_words(session["surah"], session["current_ayah"])
+                            
+                            # ✅ CRITICAL: Set word position to resume from exact word
+                            if session["position"] > 0:
+                                word_proc.current_word_index = session["position"]
+                                print(f"   ⏩ Word processor starting from word index {session['position']} (word #{session['position'] + 1})")
+                            else:
+                                word_proc.current_word_index = 0
+                                print(f"   📍 Word processor starting from beginning of ayah")
+                            
                             word_processor_instances[session["session_id"]] = word_proc
                             
                             # Save active state to Redis immediately to refresh TTL
@@ -1677,6 +1726,80 @@ async def websocket_recite(websocket: WebSocket):
             })
         except Exception as send_error:
             print(f"❌ Failed to send error to client: {send_error}")
+
+# ==============================================================================
+# 📌 SESSION MANAGEMENT API
+# ==============================================================================
+
+@app.get("/api/sessions/last/{user_uuid}")
+async def get_last_paused_session(user_uuid: str):
+    """Get the most recent paused session for a user"""
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.get(
+                f"{supabase_client.supabase_url}/rest/v1/live_sessions?"
+                f"user_uuid=eq.{user_uuid}&"
+                f"status=eq.paused&"
+                f"order=updated_at.desc&"
+                f"limit=1",
+                headers=supabase_client.headers
+            )
+            
+            if response.status_code == 200:
+                sessions = response.json()
+                if sessions:
+                    return {"success": True, "session": sessions[0]}
+            
+            return {"success": False, "message": "No paused session found"}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+@app.get("/api/sessions/all/{user_uuid}")
+async def get_all_paused_sessions(user_uuid: str):
+    """Get all paused sessions for a user"""
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.get(
+                f"{supabase_client.supabase_url}/rest/v1/live_sessions?"
+                f"user_uuid=eq.{user_uuid}&"
+                f"status=eq.paused&"
+                f"order=updated_at.desc&"
+                f"limit=50",  # Last 50 sessions
+                headers=supabase_client.headers
+            )
+            
+            if response.status_code == 200:
+                sessions = response.json()
+                return {
+                    "success": True,
+                    "sessions": sessions,
+                    "count": len(sessions)
+                }
+            
+            return {"success": False, "message": "Failed to fetch sessions"}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+@app.delete("/api/sessions/{session_id}")
+async def delete_session(session_id: str):
+    """Delete/Stop a paused session"""
+    try:
+        async with httpx.AsyncClient() as client:
+            # Delete from database
+            response = await client.delete(
+                f"{supabase_client.supabase_url}/rest/v1/live_sessions?"
+                f"session_id=eq.{session_id}",
+                headers=supabase_client.headers
+            )
+            
+            if response.status_code in [200, 204]:
+                # Also delete from Redis cache if exists
+                redis_client.delete_session(session_id)
+                return {"success": True, "message": "Session deleted"}
+            
+            return {"success": False, "message": f"Failed to delete: {response.status_code}"}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
 
 # ==============================================================================
 # 📖 MUSHAF SLIDING PAGES HTTP API (Fast loading)

@@ -90,7 +90,15 @@ class SupabaseClient:
                 else:
                     print(f"💾 Saving anonymous session")
                 
-                # Save to live_sessions table
+                # ✅ UPSERT: Update if session_id exists, insert if not
+                # Use DELETE + INSERT approach for guaranteed upsert
+                # First, try to delete existing session with same session_id
+                delete_response = await client.delete(
+                    f"{self.supabase_url}/rest/v1/live_sessions?session_id=eq.{session_id}",
+                    headers=self.headers
+                )
+                
+                # Then insert the new/updated session
                 response = await client.post(
                     f"{self.supabase_url}/rest/v1/live_sessions",
                     headers=self.headers,
