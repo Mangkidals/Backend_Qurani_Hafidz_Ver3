@@ -565,6 +565,7 @@ async def websocket_recite(websocket: WebSocket):
         "verses": [],
         "last_alignment": [],
         "verse_status": {},  # Store permanent verse statuses
+        "word_status_map": {},  # ✅ NEW: Store per-word status {ayah: {word_index: status}}
         "tartib_status": {},  # 🎯 TARTIB: Track sequence evaluation (correct/skipped/unread)
         "expected_ayah": 1,  # 🎯 TARTIB: Next expected ayah in sequence (will be updated on start)
         "session_id": f"session_{int(time.time())}",
@@ -598,23 +599,31 @@ async def websocket_recite(websocket: WebSocket):
             return
         
         try:
+            # ✅ NEW: Get current word position from word processor
+            word_proc = word_processor_instances.get(session["session_id"])
+            current_position = word_proc.current_word_index if word_proc else 0
+            
             state = {
                 "session_id": session.get("session_id"),
                 "user_uuid": session.get("user_uuid"),
                 "user_email": session.get("user_email"),
                 "surah_id": session.get("surah"),
                 "ayah": session.get("current_ayah"),
+                "position": current_position,  # ✅ NEW: Save word position
                 "expected_ayah": session.get("expected_ayah"),
                 "verse_status": session.get("verse_status", {}),
+                "word_status_map": session.get("word_status_map", {}),  # ✅ NEW: Save word status
                 "tartib_status": session.get("tartib_status", {}),
                 "data": {
                     "verse_status": session.get("verse_status", {}),
+                    "word_status_map": session.get("word_status_map", {}),  # ✅ NEW
                     "tartib_status": session.get("tartib_status", {})
                 },
                 "status": status,
                 "updated_at": time.time()
             }
             redis_client.save_session(session["session_id"], state)
+            print(f"💾 Redis saved: Ayah {session.get('current_ayah')}, Position {current_position}, Status {status}")
         except Exception as e:
             print(f"⚠️ Redis save failed: {e}")
 
@@ -835,19 +844,29 @@ async def websocket_recite(websocket: WebSocket):
             
             # 🚀 INSTANT SEND: Kirim word-by-word feedback LANGSUNG tanpa delay/queue
             for word_result in word_results:
+                ayah = word_result["ayah"]
+                word_idx = word_result["word_index"]
+                status = word_result["status"]
+                
+                # ✅ NEW: Update word_status_map in session
+                if ayah not in session["word_status_map"]:
+                    session["word_status_map"][ayah] = {}
+                session["word_status_map"][ayah][word_idx] = status
+                
                 await websocket.send_json({
                     "type": "word_feedback",
-                    "ayah": word_result["ayah"],
-                    "word_index": word_result["word_index"],
+                    "ayah": ayah,
+                    "word_index": word_idx,
                     "expected_word": word_result["expected_word"],
                     "transcribed_word": word_result["transcribed_word"],
-                    "status": word_result["status"],  # matched, mismatched, close
+                    "status": status,  # matched, mismatched, close
                     "similarity": word_result["similarity"],
                     "total_words": word_result["total_words"],
                     "is_complete": word_result["is_complete"]
                 })
-                print(f"📝 Word {word_result['word_index']+1}/{word_result['total_words']}: {word_result['status']} (similarity: {word_result['similarity']:.2f})")
-                print(f"   ✅ SENT word_feedback to frontend: ayah={word_result['ayah']}, word={word_result['word_index']}, status={word_result['status']}")
+                print(f"📝 Word {word_idx+1}/{word_result['total_words']}: {status} (similarity: {word_result['similarity']:.2f})")
+                print(f"   ✅ SENT word_feedback to frontend: ayah={ayah}, word={word_idx}, status={status}")
+                print(f"   💾 Updated word_status_map[{ayah}][{word_idx}] = {status}")
             
             # Jika ayah selesai, load ayah berikutnya
             if word_results and word_results[-1]["is_complete"]:
@@ -880,12 +899,18 @@ async def websocket_recite(websocket: WebSocket):
                 # ✅ CRITICAL: SKIP ayah-level alignment system
                 # Word processor already handled ayah progression
                 print(f"🚫 EARLY RETURN: Skipping ayah-level alignment (word processor controls progression)")
+                
+                # ✅ Save to Redis with updated position
+                save_session_to_redis("active")
+                
                 consume_buffer(slice_end)
                 
                 # ✅ CLEAR alignment system state to prevent interference
                 session["alignment_attempts"] = 0
                 session["alignment_score"] = 0.0
                 session["alignment_warmedup"] = False
+                session["confirmation_buffer"] = {}  # ✅ NEW: Clear confirmation buffer
+                session["pending_queue"] = []  # ✅ NEW: Clear pending queue
                 
                 return  # ✅ EXIT IMMEDIATELY - DO NOT run ayah-level code below!
         else:
@@ -1297,6 +1322,7 @@ async def websocket_recite(websocket: WebSocket):
                             # Restore progress data
                             session_data = saved_session.get("data", {})
                             session["verse_status"] = session_data.get("verse_status", {}) or saved_session.get("verse_status", {})
+                            session["word_status_map"] = session_data.get("word_status_map", {}) or saved_session.get("word_status_map", {})  # ✅ NEW
                             session["tartib_status"] = session_data.get("tartib_status", {}) or saved_session.get("tartib_status", {})
                             
                             # If expected_ayah not in saved data, infer it
@@ -1307,6 +1333,7 @@ async def websocket_recite(websocket: WebSocket):
                             
                             print(f"✅ Session RESUMED from {source}: Surah {session['surah']}, Ayah {session['current_ayah']}, Position {session['position']}")
                             print(f"   📊 Restored {len(session['verse_status'])} verse statuses")
+                            print(f"   🎨 Restored word colors for {len(session['word_status_map'])} ayahs")  # ✅ NEW
                             
                             # Load verses
                             session["verses"] = await text_aligner.get_surah_verses(session["surah"]) or []
@@ -1328,13 +1355,15 @@ async def websocket_recite(websocket: WebSocket):
                             # Save active state to Redis immediately to refresh TTL
                             save_session_to_redis("active")
                             
-                            # Send resume confirmation
+                            # Send resume confirmation with word_status_map
                             await websocket.send_json({
                                 "type": "resumed",
-                                "message": f"Resumed from Surah {session['surah']}, Ayah {session['current_ayah']}",
+                                "message": f"Resumed from Surah {session['surah']}, Ayah {session['current_ayah']}, Word {session['position'] + 1}",
                                 "surah": session["surah"],
                                 "ayah": session["current_ayah"],
+                                "position": session["position"],  # ✅ NEW
                                 "verse_status": session["verse_status"],
+                                "word_status_map": session["word_status_map"],  # ✅ NEW: Send word colors!
                                 "tartib_status": session["tartib_status"],
                                 "expected_ayah": session["expected_ayah"],
                                 "session_id": session["session_id"]
@@ -1561,8 +1590,12 @@ async def websocket_recite(websocket: WebSocket):
                 await process_buffer_and_emit_progress()
 
             elif mtype == "pause":
-                # ⏸️ PAUSE: User tetap di halaman, bisa resume
+                # ⏸️ PAUSE: User temporary stop, bisa resume nanti
                 print(f"⏸️ Session PAUSED by user")
+                
+                # ✅ Get current word position
+                word_proc = word_processor_instances.get(session["session_id"])
+                current_position = word_proc.current_word_index if word_proc else 0
                 
                 # 💾 Save state to Redis (paused)
                 save_session_to_redis("paused")
@@ -1601,28 +1634,32 @@ async def websocket_recite(websocket: WebSocket):
                         user_id=session.get("user_id", "anonymous"),
                         surah_id=session.get("surah", 36),
                         ayah=ayah_number,
+                        position=current_position,  # ✅ NEW: Save word position
                         matched=acc.get("matched", 0.0),
                         errors=acc.get("errors", 0.0),
                         skipped=acc.get("skipped", 0.0),
                         verse_status=session.get("verse_status", {}),
+                        word_status_map=session.get("word_status_map", {}),  # ✅ NEW: Save word colors
                         tartib_status=session.get("tartib_status", {}),
                         tartib_stats=tartib_stats,
                         user_uuid=session.get("user_uuid"),
                         user_email=session.get("user_email"),
                         status="paused"  # ⬅️ IMPORTANT: Mark as paused
                     )
-                    print(f"💾 Session saved with status PAUSED (can resume)")
+                    print(f"💾 Session saved to Supabase with status PAUSED (Ayah {ayah_number}, Position {current_position})")
                 except Exception as e:
                     print(f"⚠️ Failed to save paused session: {e}")
 
-                # Send paused confirmation
+                # Send paused confirmation with word position
                 await websocket.send_json({
                     "type": "paused",
-                    "message": "Session paused. You can resume anytime.",
+                    "message": f"Session paused at Surah {session['surah']}, Ayah {ayah_number}, Word {current_position + 1}. You can resume anytime.",
                     "session_id": session["session_id"],
                     "surah": session["surah"],
                     "ayah": ayah_number,
-                    "verse_status_map": session["verse_status"],
+                    "position": current_position,  # ✅ NEW: Send position to frontend
+                    "verse_status": session["verse_status"],
+                    "word_status_map": session["word_status_map"],  # ✅ NEW: Send word colors
                     "tartib_status": session["tartib_status"],
                     "tartib_stats": tartib_stats
                 })
@@ -1632,11 +1669,12 @@ async def websocket_recite(websocket: WebSocket):
                 break
 
             elif mtype == "stop":
-                # 🛑 STOP/DONE: User keluar halaman, session completed
-                print(f"🛑 Session COMPLETED by user")
+                # 🛑 STOP: User selesai recording, session COMPLETED (tidak bisa resume)
+                print(f"🛑 Session STOPPED (completed) by user")
                 
-                # 🗑️ Clear from Redis
-                redis_client.delete_session(session["session_id"])
+                # ✅ Get current position
+                word_proc = word_processor_instances.get(session["session_id"])
+                current_position = word_proc.current_word_index if word_proc else 0
                 
                 # Process pending queue
                 pending_queue = session.get("pending_queue", [])
@@ -1680,26 +1718,32 @@ async def websocket_recite(websocket: WebSocket):
                     "expected_ayah": session["expected_ayah"]
                 })
 
-                # Save to Supabase with status "completed"
+                # ✅ Save to Supabase with status "stopped" (completed, cannot resume)
                 try:
                     await supabase_client.save_session(
                         session_id=session.get("session_id", f"session_{int(time.time())}"),
                         user_id=session.get("user_id", "anonymous"),
                         surah_id=session.get("surah", 36),
                         ayah=ayah_number,
+                        position=current_position,  # ✅ NEW: Save final position
                         matched=acc.get("matched", 0.0),
                         errors=acc.get("errors", 0.0),
                         skipped=acc.get("skipped", 0.0),
                         verse_status=session.get("verse_status", {}),
+                        word_status_map=session.get("word_status_map", {}),  # ✅ NEW: Save word colors
                         tartib_status=session.get("tartib_status", {}),
                         tartib_stats=tartib_stats,
                         user_uuid=session.get("user_uuid"),
                         user_email=session.get("user_email"),
-                        status="completed"  # ⬅️ IMPORTANT: Mark as completed
+                        status="stopped"  # ✅ NEW: Mark as stopped (completed, cannot resume)
                     )
-                    print(f"💾 Session saved with status COMPLETED")
+                    print(f"💾 Session saved to Supabase with status STOPPED (Ayah {ayah_number}, Position {current_position})")
+                    
+                    # 🗑️ Clear from Redis (stopped sessions don't need quick resume)
+                    redis_client.delete_session(session["session_id"])
+                    print(f"🗑️ Cleared from Redis (session completed)")
                 except Exception as e:
-                    print(f"⚠️ Failed to save session: {e}")
+                    print(f"⚠️ Failed to save stopped session: {e}")
 
                 await websocket.send_json({"type": "completed", "message": "Session completed."})
                 await websocket.close()

@@ -31,11 +31,12 @@ class SupabaseClient:
         skipped: float,
         position: int = 0,
         verse_status: dict = None,
+        word_status_map: dict = None,  # ✅ NEW: Per-word status colors
         tartib_status: dict = None,
         tartib_stats: dict = None,
         user_uuid: str = None,
         user_email: str = None,
-        status: str = "completed",  # ✅ NEW: Support paused/completed
+        status: str = "completed",  # ✅ Support paused/stopped/completed
     ) -> Optional[dict]:
         """
         Save recitation session to Supabase live_sessions table
@@ -48,11 +49,13 @@ class SupabaseClient:
             matched: Percentage of matched words
             errors: Percentage of errors
             skipped: Percentage of skipped words
-            position: Current position in recitation
+            position: Current word position (0-based index)
             verse_status: Dictionary mapping ayah numbers to permanent status
+            word_status_map: Dictionary mapping {ayah: {word_index: status}} for word colors
             tartib_status: Dictionary mapping ayah numbers to tartib evaluation (correct/skipped/unread)
             tartib_stats: Statistics for tartib evaluation (correct, skipped, total counts)
             user_uuid: UUID from auth.users (for authenticated users)
+            status: Session status (paused/stopped/completed)
         
         Returns:
             Response data or None if failed
@@ -78,10 +81,11 @@ class SupabaseClient:
                         "errors": errors,
                         "skipped": skipped,
                         "verse_status": verse_status or {},
+                        "word_status_map": word_status_map or {},  # ✅ NEW: Save word colors
                         "tartib_status": tartib_status or {},
                         "tartib_stats": tartib_stats or {}
                     },
-                    "status": status  # ✅ Use parameter (paused or completed)
+                    "status": status  # ✅ Support paused/stopped/completed
                 }
                 
                 if user_uuid:
