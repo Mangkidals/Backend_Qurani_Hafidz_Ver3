@@ -1,0 +1,343 @@
+"""
+Redis Session Manager - Clean structure for session and word results storage
+
+Redis Structure:
+1. Session Metadata: s-{session_id} (HASH)
+   - id, user_id, setoran, ke, location, benar_count, salah_count, total_words, status, created, updated
+
+2. Word Results: q-{session_id}:{surah}:{ayah}:{word} (STRING)
+   - Value: "benar" or "salah"
+
+TTL: 24 hours for both
+"""
+
+import time
+from typing import Dict, List, Optional
+from .status_helper import get_word_status
+
+
+class RedisSessionManager:
+    """Manage recitation sessions in Redis with clean structure"""
+    
+    def __init__(self, redis_client):
+        """
+        Initialize with Redis client
+        
+        Args:
+            redis_client: Redis client instance (should have is_available() method)
+        """
+        self.redis = redis_client
+        self.ttl = 86400  # 24 hours in seconds
+    
+    def is_available(self) -> bool:
+        """Check if Redis is available"""
+        return self.redis and self.redis.is_available()
+    
+    def create_session(
+        self,
+        session_id: str,
+        user_id: str,
+        location: str,
+        setoran: str = "surat",
+        ke: str = "1"
+    ) -> bool:
+        """
+        Create new session in Redis
+        
+        Args:
+            session_id: Unique session ID
+            user_id: User email or UUID
+            location: Starting location (surah:ayah:word)
+            setoran: Type of setoran (surat/juz/halaman)
+            ke: Which surat/juz/page number
+        
+        Returns:
+            True if created successfully
+        """
+        if not self.is_available():
+            return False
+        
+        try:
+            key = f"s-{session_id}"
+            now = time.time()
+            
+            data = {
+                "id": session_id,
+                "user_id": user_id,
+                "setoran": setoran,
+                "ke": ke,
+                "location": location,
+                "benar_count": "0",
+                "salah_count": "0",
+                "total_words": "0",
+                "status": "active",
+                "created": str(now),
+                "updated": str(now)
+            }
+            
+            # Save as HASH
+            self.redis.client.hset(key, mapping=data)
+            
+            # Set TTL
+            self.redis.client.expire(key, self.ttl)
+            
+            print(f"✅ Redis session created: {key}")
+            return True
+            
+        except Exception as e:
+            print(f"❌ Failed to create session: {e}")
+            return False
+    
+    def save_word(
+        self,
+        session_id: str,
+        surah: int,
+        ayah: int,
+        word: int,
+        similarity: float,
+        threshold: float = 0.55
+    ) -> bool:
+        """
+        Save word result and update counters
+        
+        Args:
+            session_id: Session ID
+            surah: Surah number
+            ayah: Ayah number
+            word: Word index (0-based)
+            similarity: Similarity score (0.0-1.0)
+            threshold: Threshold for "benar" (default 0.55)
+        
+        Returns:
+            True if saved successfully
+        """
+        if not self.is_available():
+            return False
+        
+        try:
+            # Get status from similarity
+            status = get_word_status(similarity, threshold)
+            
+            # Save word result: q-{session_id}:{surah}:{ayah}:{word} = "benar"/"salah"
+            word_key = f"q-{session_id}:{surah}:{ayah}:{word}"
+            self.redis.client.set(word_key, status, ex=self.ttl)
+            
+            # Update session counters
+            session_key = f"s-{session_id}"
+            
+            # Increment appropriate counter
+            if status == "benar":
+                self.redis.client.hincrby(session_key, "benar_count", 1)
+            else:
+                self.redis.client.hincrby(session_key, "salah_count", 1)
+            
+            # Increment total
+            self.redis.client.hincrby(session_key, "total_words", 1)
+            
+            # Update location and timestamp
+            location = f"{surah}:{ayah}:{word}"
+            self.redis.client.hset(session_key, "location", location)
+            self.redis.client.hset(session_key, "updated", str(time.time()))
+            
+            # Refresh TTL
+            self.redis.client.expire(session_key, self.ttl)
+            
+            return True
+            
+        except Exception as e:
+            print(f"❌ Failed to save word: {e}")
+            return False
+    
+    def get_session(self, session_id: str) -> Optional[Dict]:
+        """
+        Get session metadata
+        
+        Args:
+            session_id: Session ID
+        
+        Returns:
+            Dict with session data or None if not found
+        """
+        if not self.is_available():
+            return None
+        
+        try:
+            key = f"s-{session_id}"
+            data = self.redis.client.hgetall(key)
+            
+            if not data:
+                return None
+            
+            # Convert bytes to str if needed
+            if isinstance(list(data.keys())[0], bytes):
+                data = {k.decode(): v.decode() for k, v in data.items()}
+            
+            return data
+            
+        except Exception as e:
+            print(f"❌ Failed to get session: {e}")
+            return None
+    
+    def get_word_results(self, session_id: str) -> List[Dict]:
+        """
+        Get all word results for a session
+        
+        Args:
+            session_id: Session ID
+        
+        Returns:
+            List of dicts with location and status
+        """
+        if not self.is_available():
+            return []
+        
+        try:
+            # Find all word keys for this session
+            pattern = f"q-{session_id}:*"
+            keys = self.redis.client.keys(pattern)
+            
+            results = []
+            for key in keys:
+                # Parse location from key: q-{session_id}:{surah}:{ayah}:{word}
+                if isinstance(key, bytes):
+                    key = key.decode()
+                
+                parts = key.split(":")
+                if len(parts) == 4:
+                    _, surah, ayah, word = parts
+                    status = self.redis.client.get(key)
+                    
+                    if isinstance(status, bytes):
+                        status = status.decode()
+                    
+                    results.append({
+                        "location": f"{surah}:{ayah}:{word}",
+                        "surah": int(surah),
+                        "ayah": int(ayah),
+                        "word": int(word),
+                        "status": status
+                    })
+            
+            # Sort by location
+            results.sort(key=lambda x: (x["surah"], x["ayah"], x["word"]))
+            
+            return results
+            
+        except Exception as e:
+            print(f"❌ Failed to get word results: {e}")
+            return []
+    
+    def update_status(self, session_id: str, status: str) -> bool:
+        """
+        Update session status (active/paused/stopped)
+        
+        Args:
+            session_id: Session ID
+            status: New status
+        
+        Returns:
+            True if updated successfully
+        """
+        if not self.is_available():
+            return False
+        
+        try:
+            key = f"s-{session_id}"
+            self.redis.client.hset(key, "status", status)
+            self.redis.client.hset(key, "updated", str(time.time()))
+            self.redis.client.expire(key, self.ttl)
+            
+            return True
+            
+        except Exception as e:
+            print(f"❌ Failed to update status: {e}")
+            return False
+    
+    def update_location(self, session_id: str, surah: int, ayah: int, word: int) -> bool:
+        """
+        Update current location
+        
+        Args:
+            session_id: Session ID
+            surah: Surah number
+            ayah: Ayah number
+            word: Word index
+        
+        Returns:
+            True if updated successfully
+        """
+        if not self.is_available():
+            return False
+        
+        try:
+            key = f"s-{session_id}"
+            location = f"{surah}:{ayah}:{word}"
+            
+            self.redis.client.hset(key, "location", location)
+            self.redis.client.hset(key, "updated", str(time.time()))
+            self.redis.client.expire(key, self.ttl)
+            
+            return True
+            
+        except Exception as e:
+            print(f"❌ Failed to update location: {e}")
+            return False
+    
+    def delete_session(self, session_id: str) -> bool:
+        """
+        Delete session and all its word results
+        
+        Args:
+            session_id: Session ID
+        
+        Returns:
+            True if deleted successfully
+        """
+        if not self.is_available():
+            return False
+        
+        try:
+            # Delete session metadata
+            session_key = f"s-{session_id}"
+            self.redis.client.delete(session_key)
+            
+            # Delete all word results
+            pattern = f"q-{session_id}:*"
+            keys = self.redis.client.keys(pattern)
+            if keys:
+                self.redis.client.delete(*keys)
+            
+            print(f"🗑️ Deleted session {session_id} and {len(keys) if keys else 0} word results")
+            return True
+            
+        except Exception as e:
+            print(f"❌ Failed to delete session: {e}")
+            return False
+    
+    def get_accuracy(self, session_id: str) -> Dict:
+        """
+        Calculate accuracy from session counters
+        
+        Args:
+            session_id: Session ID
+        
+        Returns:
+            Dict with benar, salah, total, accuracy
+        """
+        session = self.get_session(session_id)
+        
+        if not session:
+            return {"benar": 0, "salah": 0, "total": 0, "accuracy": 0.0}
+        
+        benar = int(session.get("benar_count", 0))
+        salah = int(session.get("salah_count", 0))
+        total = int(session.get("total_words", 0))
+        
+        accuracy = (benar / total * 100) if total > 0 else 0.0
+        
+        return {
+            "benar": benar,
+            "salah": salah,
+            "total": total,
+            "accuracy": round(accuracy, 2)
+        }

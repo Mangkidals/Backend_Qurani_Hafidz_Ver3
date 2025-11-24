@@ -29,6 +29,9 @@ from .word_processor import WordProcessor
 from .jwt_validator import extract_user_from_query_params, extract_user_from_message
 from .redis_client import redis_client
 from .location_parser import Location, LocationParser
+from .core.redis_session_manager import RedisSessionManager
+from .core.status_helper import get_word_status
+from .api import session_router
 
 # Audio Quality & Tajweed Modules
 try:
@@ -63,6 +66,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Include REST API routers
+app.include_router(session_router)
+
 # Initialize core services
 model_path = os.getenv("MODEL_PATH", r"D:\Flutter_Project\Qurani\Cuda_Qurani\backend_cuda_qurani\app\whisper-base-ar-quran")
 whisper_service = WhisperService(model_path=model_path)
@@ -72,6 +78,9 @@ supabase_client = SupabaseClient()
 
 # Initialize word processor for per-word processing
 word_processor_instances = {}  # session_id -> WordProcessor
+
+# Initialize Redis session manager
+redis_session_manager = RedisSessionManager(redis_client)
 
 # Initialize audio quality and Tajweed services
 if AUDIO_QUALITY_AVAILABLE:
@@ -592,37 +601,28 @@ async def websocket_recite(websocket: WebSocket):
     chunk_duration = 1.5  # ⚡ Reduced from 3.0s to 1.5s for faster response
     required_samples = int(sample_rate * chunk_duration)
 
-    # 🔄 Redis Helper
+    # 🔄 Redis Helper - Using RedisSessionManager
     def save_session_to_redis(status="active"):
         """Save current session state to Redis for quick resume"""
-        if not redis_client.is_available():
+        if not redis_session_manager.is_available():
             return
         
         try:
-            # ✅ NEW: Get current word position from word processor
+            # Get current word position from word processor
             word_proc = word_processor_instances.get(session["session_id"])
             current_position = word_proc.current_word_index if word_proc else 0
             
-            state = {
-                "session_id": session.get("session_id"),
-                "user_uuid": session.get("user_uuid"),
-                "user_email": session.get("user_email"),
-                "surah_id": session.get("surah"),
-                "ayah": session.get("current_ayah"),
-                "position": current_position,  # ✅ NEW: Save word position
-                "expected_ayah": session.get("expected_ayah"),
-                "verse_status": session.get("verse_status", {}),
-                "word_status_map": session.get("word_status_map", {}),  # ✅ NEW: Save word status
-                "tartib_status": session.get("tartib_status", {}),
-                "data": {
-                    "verse_status": session.get("verse_status", {}),
-                    "word_status_map": session.get("word_status_map", {}),  # ✅ NEW
-                    "tartib_status": session.get("tartib_status", {})
-                },
-                "status": status,
-                "updated_at": time.time()
-            }
-            redis_client.save_session(session["session_id"], state)
+            # Update session location
+            redis_session_manager.update_location(
+                session["session_id"],
+                session.get("surah"),
+                session.get("current_ayah"),
+                current_position
+            )
+            
+            # Update status
+            redis_session_manager.update_status(session["session_id"], status)
+            
             print(f"💾 Redis saved: Ayah {session.get('current_ayah')}, Position {current_position}, Status {status}")
         except Exception as e:
             print(f"⚠️ Redis save failed: {e}")
@@ -846,12 +846,20 @@ async def websocket_recite(websocket: WebSocket):
             for word_result in word_results:
                 ayah = word_result["ayah"]
                 word_idx = word_result["word_index"]
-                status = word_result["status"]
+                similarity = word_result["similarity"]
                 
-                # ✅ NEW: Update word_status_map in session
-                if ayah not in session["word_status_map"]:
-                    session["word_status_map"][ayah] = {}
-                session["word_status_map"][ayah][word_idx] = status
+                # ✅ Convert similarity to simple status: "benar" or "salah"
+                simple_status = get_word_status(similarity, threshold=0.55)
+                
+                # ✅ Save to Redis using RedisSessionManager
+                redis_session_manager.save_word(
+                    session["session_id"],
+                    session["surah"],
+                    ayah,
+                    word_idx,
+                    similarity,
+                    threshold=0.55
+                )
                 
                 await websocket.send_json({
                     "type": "word_feedback",
@@ -859,14 +867,14 @@ async def websocket_recite(websocket: WebSocket):
                     "word_index": word_idx,
                     "expected_word": word_result["expected_word"],
                     "transcribed_word": word_result["transcribed_word"],
-                    "status": status,  # matched, mismatched, close
+                    "status": simple_status,  # "benar" or "salah"
                     "similarity": word_result["similarity"],
                     "total_words": word_result["total_words"],
                     "is_complete": word_result["is_complete"]
                 })
-                print(f"📝 Word {word_idx+1}/{word_result['total_words']}: {status} (similarity: {word_result['similarity']:.2f})")
-                print(f"   ✅ SENT word_feedback to frontend: ayah={ayah}, word={word_idx}, status={status}")
-                print(f"   💾 Updated word_status_map[{ayah}][{word_idx}] = {status}")
+                print(f"📝 Word {word_idx+1}/{word_result['total_words']}: {simple_status} (similarity: {word_result['similarity']:.2f})")
+                print(f"   ✅ SENT word_feedback to frontend: ayah={ayah}, word={word_idx}, status={simple_status}")
+                print(f"   💾 Saved to Redis: q-{session['session_id']}:{session['surah']}:{ayah}:{word_idx} = {simple_status}")
             
             # Jika ayah selesai, load ayah berikutnya
             if word_results and word_results[-1]["is_complete"]:
@@ -1355,15 +1363,16 @@ async def websocket_recite(websocket: WebSocket):
                             # Save active state to Redis immediately to refresh TTL
                             save_session_to_redis("active")
                             
-                            # Send resume confirmation with word_status_map
+                            # Send resume confirmation - get word results from Redis
+                            word_results = redis_session_manager.get_word_results(session["session_id"])
+                            
                             await websocket.send_json({
                                 "type": "resumed",
                                 "message": f"Resumed from Surah {session['surah']}, Ayah {session['current_ayah']}, Word {session['position'] + 1}",
                                 "surah": session["surah"],
                                 "ayah": session["current_ayah"],
-                                "position": session["position"],  # ✅ NEW
-                                "verse_status": session["verse_status"],
-                                "word_status_map": session["word_status_map"],  # ✅ NEW: Send word colors!
+                                "position": session["position"],
+                                "word_results": word_results,  # List of {location, status}
                                 "tartib_status": session["tartib_status"],
                                 "expected_ayah": session["expected_ayah"],
                                 "session_id": session["session_id"]
@@ -1524,7 +1533,21 @@ async def websocket_recite(websocket: WebSocket):
                     print(f"  📖 Tajweed analysis: {'enabled' if session['enable_tajweed_analysis'] else 'disabled'}")
                     print(f"  🗣️ Makharij analysis: {'enabled' if session['enable_makharij_analysis'] else 'disabled'}")
                 
-                # 💾 Save initial state to Redis
+                # 💾 Create session in Redis using RedisSessionManager
+                current_location = Location.from_components(
+                    session["surah"],
+                    session["current_ayah"],
+                    session.get("word", 0)
+                )
+                
+                redis_session_manager.create_session(
+                    session_id=session["session_id"],
+                    user_id=session.get("user_email") or session.get("user_id", "anonymous"),
+                    location=str(current_location),
+                    setoran="surat",
+                    ke=str(session["surah"])
+                )
+                
                 save_session_to_redis("active")
                 
                 # Build location string
@@ -1628,38 +1651,50 @@ async def websocket_recite(websocket: WebSocket):
                 }
                 
                 # Save to Supabase with status "paused"
+                # Get word results from Redis to save to database
+                word_results_for_db = {}
+                word_results = redis_session_manager.get_word_results(session["session_id"])
+                for word_data in word_results:
+                    ayah_key = word_data["ayah"]
+                    word_idx = word_data["word"]
+                    if ayah_key not in word_results_for_db:
+                        word_results_for_db[ayah_key] = {}
+                    word_results_for_db[ayah_key][word_idx] = word_data["status"]
+                
                 try:
                     await supabase_client.save_session(
                         session_id=session.get("session_id", f"session_{int(time.time())}"),
                         user_id=session.get("user_id", "anonymous"),
                         surah_id=session.get("surah", 36),
                         ayah=ayah_number,
-                        position=current_position,  # ✅ NEW: Save word position
+                        position=current_position,
                         matched=acc.get("matched", 0.0),
                         errors=acc.get("errors", 0.0),
                         skipped=acc.get("skipped", 0.0),
-                        verse_status=session.get("verse_status", {}),
-                        word_status_map=session.get("word_status_map", {}),  # ✅ NEW: Save word colors
+                        word_status_map=word_results_for_db,
                         tartib_status=session.get("tartib_status", {}),
                         tartib_stats=tartib_stats,
                         user_uuid=session.get("user_uuid"),
                         user_email=session.get("user_email"),
-                        status="paused"  # ⬅️ IMPORTANT: Mark as paused
+                        status="paused"
                     )
                     print(f"💾 Session saved to Supabase with status PAUSED (Ayah {ayah_number}, Position {current_position})")
                 except Exception as e:
                     print(f"⚠️ Failed to save paused session: {e}")
 
-                # Send paused confirmation with word position
+                # Send paused confirmation - get word results from Redis
+                word_results = redis_session_manager.get_word_results(session["session_id"])
+                accuracy = redis_session_manager.get_accuracy(session["session_id"])
+                
                 await websocket.send_json({
                     "type": "paused",
                     "message": f"Session paused at Surah {session['surah']}, Ayah {ayah_number}, Word {current_position + 1}. You can resume anytime.",
                     "session_id": session["session_id"],
                     "surah": session["surah"],
                     "ayah": ayah_number,
-                    "position": current_position,  # ✅ NEW: Send position to frontend
-                    "verse_status": session["verse_status"],
-                    "word_status_map": session["word_status_map"],  # ✅ NEW: Send word colors
+                    "position": current_position,
+                    "word_results": word_results,  # List of {location, status}
+                    "accuracy": accuracy,  # {benar, salah, total, accuracy}
                     "tartib_status": session["tartib_status"],
                     "tartib_stats": tartib_stats
                 })
@@ -1704,38 +1739,47 @@ async def websocket_recite(websocket: WebSocket):
                     "total": len(session["tartib_status"])
                 }
                 
-                # Send summary to frontend
+                # Send summary to frontend - get results from Redis
+                word_results = redis_session_manager.get_word_results(session["session_id"])
+                accuracy = redis_session_manager.get_accuracy(session["session_id"])
+                
                 await websocket.send_json({
                     "type": "summary",
                     "ayah": ayah_number,
-                    "matched": acc.get("matched", 0.0),
-                    "errors": acc.get("errors", 0.0),
-                    "skipped": acc.get("skipped", 0.0),
-                    "status": status,
-                    "verse_status_map": session["verse_status"],
+                    "word_results": word_results,  # List of {location, status}
+                    "accuracy": accuracy,  # {benar, salah, total, accuracy}
                     "tartib_status": session["tartib_status"],
                     "tartib_stats": tartib_stats,
                     "expected_ayah": session["expected_ayah"]
                 })
 
-                # ✅ Save to Supabase with status "stopped" (completed, cannot resume)
+                # Save to Supabase with status "stopped" (completed, cannot resume)
+                # Get word results from Redis to save to database
+                word_results_for_db = {}
+                word_results = redis_session_manager.get_word_results(session["session_id"])
+                for word_data in word_results:
+                    ayah_key = word_data["ayah"]
+                    word_idx = word_data["word"]
+                    if ayah_key not in word_results_for_db:
+                        word_results_for_db[ayah_key] = {}
+                    word_results_for_db[ayah_key][word_idx] = word_data["status"]
+                
                 try:
                     await supabase_client.save_session(
                         session_id=session.get("session_id", f"session_{int(time.time())}"),
                         user_id=session.get("user_id", "anonymous"),
                         surah_id=session.get("surah", 36),
                         ayah=ayah_number,
-                        position=current_position,  # ✅ NEW: Save final position
+                        position=current_position,
                         matched=acc.get("matched", 0.0),
                         errors=acc.get("errors", 0.0),
                         skipped=acc.get("skipped", 0.0),
-                        verse_status=session.get("verse_status", {}),
-                        word_status_map=session.get("word_status_map", {}),  # ✅ NEW: Save word colors
+                        word_status_map=word_results_for_db,
                         tartib_status=session.get("tartib_status", {}),
                         tartib_stats=tartib_stats,
                         user_uuid=session.get("user_uuid"),
                         user_email=session.get("user_email"),
-                        status="stopped"  # ✅ NEW: Mark as stopped (completed, cannot resume)
+                        status="stopped"
                     )
                     print(f"💾 Session saved to Supabase with status STOPPED (Ayah {ayah_number}, Position {current_position})")
                     
