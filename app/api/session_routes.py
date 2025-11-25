@@ -49,8 +49,8 @@ async def start_session(request: dict):
         if not location:
             raise HTTPException(status_code=400, detail=f"Invalid location format: {location_input}")
         
-        # Generate session ID
-        session_id = f"session_{int(time.time())}_{hash(user_id)}"
+        # Generate session ID (simple timestamp)
+        session_id = str(int(time.time()))
         
         # Create session in Redis
         success = redis_manager.create_session(

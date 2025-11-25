@@ -10,10 +10,18 @@ Examples:
     1:1:1 = Surah 1, Ayah 1, Word 1 (first word "بِسْمِ")
     1:1:0 = Surah 1, Ayah 1, Word 0 (start of ayah, before first word)
     2:50:1 = Surah 2, Ayah 50, Word 1 (first word of ayah 50)
+
+Setoran Modes:
+    - surat: Recite specific surah (location format: surah:ayah:word)
+    - juz: Recite specific juz (1-30), location derived from juz start point
+    - halaman: Recite specific page (1-604), location derived from page first word
 """
 
-from typing import Dict, Optional
+from typing import Dict, Optional, Literal
 from dataclasses import dataclass
+
+# Type alias for setoran modes
+SetoranMode = Literal["surat", "juz", "halaman"]
 
 
 @dataclass
@@ -22,17 +30,35 @@ class Location:
     surah: int
     ayah: int
     word: int  # 1-based! word=1 is first word, word=0 is start of ayah
+    setoran_mode: Optional[SetoranMode] = None  # 'surat', 'juz', or 'halaman'
+    setoran_ke: Optional[int] = None  # Which surah/juz/page number
     
     def __str__(self) -> str:
         return f"{self.surah}:{self.ayah}:{self.word}"
     
     def to_dict(self) -> Dict:
-        return {
+        result = {
             "surah": self.surah,
             "ayah": self.ayah,
             "word": self.word,
             "location_str": str(self)
         }
+        if self.setoran_mode:
+            result["setoran_mode"] = self.setoran_mode
+        if self.setoran_ke:
+            result["setoran_ke"] = self.setoran_ke
+        return result
+    
+    def get_setoran_description(self) -> str:
+        """Get human-readable description of setoran"""
+        if self.setoran_mode == "surat":
+            return f"Surat {self.setoran_ke or self.surah}"
+        elif self.setoran_mode == "juz":
+            return f"Juz {self.setoran_ke}"
+        elif self.setoran_mode == "halaman":
+            return f"Halaman {self.setoran_ke}"
+        else:
+            return f"Surat {self.surah}"
     
     @property
     def is_at_start(self) -> bool:
@@ -122,7 +148,14 @@ class Location:
         )
     
     @classmethod
-    def from_components(cls, surah: int, ayah: int = 1, word: int = 0) -> "Location":
+    def from_components(
+        cls, 
+        surah: int, 
+        ayah: int = 1, 
+        word: int = 0,
+        setoran_mode: Optional[SetoranMode] = None,
+        setoran_ke: Optional[int] = None
+    ) -> "Location":
         """
         Create Location from individual components
         
@@ -130,8 +163,16 @@ class Location:
             surah: Surah number (1-114)
             ayah: Ayah number (1-N)
             word: Word index (0-N, where 0=start of ayah, 1=first word)
+            setoran_mode: Optional setoran mode ('surat', 'juz', 'halaman')
+            setoran_ke: Optional setoran target (surah/juz/page number)
         """
-        return cls(surah=surah, ayah=ayah, word=word)
+        return cls(
+            surah=surah, 
+            ayah=ayah, 
+            word=word,
+            setoran_mode=setoran_mode,
+            setoran_ke=setoran_ke
+        )
 
 
 class LocationParser:

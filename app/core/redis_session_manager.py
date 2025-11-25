@@ -2,15 +2,29 @@
 Redis Session Manager - Clean structure for session and word results storage
 
 Redis Structure:
-1. Session Metadata: s-{session_id} (HASH)
+1. Session Metadata: {session_id}-s (HASH)
+   Example: 1763962863-s (session ID first, then -s)
    - id, user_id, setoran, ke, location, benar_count, salah_count, total_words, status, created, updated
 
-2. Word Results: q-{session_id}:{surah}:{ayah}:{word} (STRING)
-   - Value: "benar" or "salah"
+2. Word Results: {session_id}-q:{surah}:{ayah}:{word} (STRING)
+   Example: 1763962863-q:1:1:4 (session ID first, then -q)
+   - Value: JSON object with complete metadata INCLUDING location key
+   - Example: {
+       "key": "1763962863-q:1:1:4",
+       "location": "1:1:4",
+       "status": "benar",
+       "similarity": 0.78,
+       "word": 4,
+       "ayah": 1,
+       "surah": 1,
+       "timestamp": 1234567890
+     }
+   - Self-contained: All info in JSON, no need to parse key
 
 TTL: 24 hours for both
 """
 
+import json
 import time
 from typing import Dict, List, Optional
 from .status_helper import get_word_status
@@ -58,7 +72,7 @@ class RedisSessionManager:
             return False
         
         try:
-            key = f"s-{session_id}"
+            key = f"{session_id}-s"  # ✅ NEW FORMAT: session_id first
             now = time.time()
             
             data = {
@@ -98,7 +112,10 @@ class RedisSessionManager:
         threshold: float = 0.55
     ) -> bool:
         """
-        Save word result and update counters
+        Save word result as JSON object with full metadata
+        
+        Key: {session_id}-q:{surah}:{ayah}:{word}  # ✅ NEW FORMAT
+        Value: JSON with status, similarity, timestamp, etc.
         
         Args:
             session_id: Session ID
@@ -118,12 +135,26 @@ class RedisSessionManager:
             # Get status from similarity
             status = get_word_status(similarity, threshold)
             
-            # Save word result: q-{session_id}:{surah}:{ayah}:{word} = "benar"/"salah"
-            word_key = f"q-{session_id}:{surah}:{ayah}:{word}"
-            self.redis.client.set(word_key, status, ex=self.ttl)
+            # ✅ Save as JSON object with metadata (including key and location)
+            word_key = f"{session_id}-q:{surah}:{ayah}:{word}"  # ✅ NEW FORMAT
+            location = f"{surah}:{ayah}:{word}"
+            
+            word_data = {
+                "key": word_key,              # Full Redis key
+                "location": location,         # Short location format
+                "status": status,
+                "similarity": round(similarity, 4),
+                "word": word,
+                "ayah": ayah,
+                "surah": surah,
+                "timestamp": int(time.time())
+            }
+            
+            # Save as JSON string
+            self.redis.client.set(word_key, json.dumps(word_data), ex=self.ttl)
             
             # Update session counters
-            session_key = f"s-{session_id}"
+            session_key = f"{session_id}-s"  # ✅ NEW FORMAT
             
             # Increment appropriate counter
             if status == "benar":
@@ -162,7 +193,7 @@ class RedisSessionManager:
             return None
         
         try:
-            key = f"s-{session_id}"
+            key = f"{session_id}-s"  # ✅ NEW FORMAT
             data = self.redis.client.hgetall(key)
             
             if not data:
@@ -180,43 +211,61 @@ class RedisSessionManager:
     
     def get_word_results(self, session_id: str) -> List[Dict]:
         """
-        Get all word results for a session
+        Get all word results for a session (parse JSON values)
         
         Args:
             session_id: Session ID
         
         Returns:
-            List of dicts with location and status
+            List of dicts with location, status, similarity, timestamp, etc.
         """
         if not self.is_available():
             return []
         
         try:
             # Find all word keys for this session
-            pattern = f"q-{session_id}:*"
+            pattern = f"{session_id}-q:*"  # ✅ NEW FORMAT
             keys = self.redis.client.keys(pattern)
             
             results = []
             for key in keys:
-                # Parse location from key: q-{session_id}:{surah}:{ayah}:{word}
+                # Parse location from key: {session_id}-q:{surah}:{ayah}:{word}
                 if isinstance(key, bytes):
                     key = key.decode()
                 
                 parts = key.split(":")
                 if len(parts) == 4:
                     _, surah, ayah, word = parts
-                    status = self.redis.client.get(key)
+                    value = self.redis.client.get(key)
                     
-                    if isinstance(status, bytes):
-                        status = status.decode()
+                    if isinstance(value, bytes):
+                        value = value.decode()
                     
-                    results.append({
-                        "location": f"{surah}:{ayah}:{word}",
-                        "surah": int(surah),
-                        "ayah": int(ayah),
-                        "word": int(word),
-                        "status": status
-                    })
+                    # ✅ Try to parse as JSON (new format)
+                    try:
+                        word_data = json.loads(value)
+                        # ✅ NEW: Use data from JSON directly (already has all info)
+                        results.append({
+                            "key": word_data.get("key", key),
+                            "location": word_data.get("location", f"{surah}:{ayah}:{word}"),
+                            "surah": word_data.get("surah", int(surah)),
+                            "ayah": word_data.get("ayah", int(ayah)),
+                            "word": word_data.get("word", int(word)),
+                            "status": word_data.get("status", "pending"),
+                            "similarity": word_data.get("similarity", 0.0),
+                            "timestamp": word_data.get("timestamp", 0)
+                        })
+                    except json.JSONDecodeError:
+                        # ⚠️ Fallback: Old format (plain string "benar"/"salah")
+                        results.append({
+                            "location": f"{surah}:{ayah}:{word}",
+                            "surah": int(surah),
+                            "ayah": int(ayah),
+                            "word": int(word),
+                            "status": value,
+                            "similarity": 0.0,
+                            "timestamp": 0
+                        })
             
             # Sort by location
             results.sort(key=lambda x: (x["surah"], x["ayah"], x["word"]))
@@ -242,7 +291,7 @@ class RedisSessionManager:
             return False
         
         try:
-            key = f"s-{session_id}"
+            key = f"{session_id}-s"  # ✅ NEW FORMAT
             self.redis.client.hset(key, "status", status)
             self.redis.client.hset(key, "updated", str(time.time()))
             self.redis.client.expire(key, self.ttl)
@@ -270,7 +319,7 @@ class RedisSessionManager:
             return False
         
         try:
-            key = f"s-{session_id}"
+            key = f"{session_id}-s"  # ✅ NEW FORMAT
             location = f"{surah}:{ayah}:{word}"
             
             self.redis.client.hset(key, "location", location)
@@ -298,11 +347,11 @@ class RedisSessionManager:
         
         try:
             # Delete session metadata
-            session_key = f"s-{session_id}"
+            session_key = f"{session_id}-s"  # ✅ NEW FORMAT
             self.redis.client.delete(session_key)
             
             # Delete all word results
-            pattern = f"q-{session_id}:*"
+            pattern = f"{session_id}-q:*"  # ✅ NEW FORMAT
             keys = self.redis.client.keys(pattern)
             if keys:
                 self.redis.client.delete(*keys)
