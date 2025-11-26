@@ -116,33 +116,34 @@ async def startup_event():
         quran_preloader = None
         return
     
-    # Load Quran data to Redis
-    success = await quran_preloader.load_quran_to_redis()
+    # ✅ CHANGED: NO PRELOAD! Use lazy loading instead
+    print("✅ Quran Preloader initialized (lazy loading mode)")
+    print("   → Surahs will be loaded on-demand when users recite")
+    print("   → Cached for instant access by other users")
     
-    if success:
-        stats = quran_preloader.get_stats()
-        print("=" * 70)
-        print("✅ Backend Ready!")
-        print(f"   Quran Cache: {stats.get('total_words', 0)} words in Redis")
-        print(f"   Version: {stats.get('version', 'unknown')}")
-        print("=" * 70)
-    else:
-        print("=" * 70)
-        print("⚠️ Backend Started (Quran cache not available)")
-        print("   Word lookup will use direct Supabase queries")
-        print("=" * 70)
+    # OPTIONAL: Preload most common surahs (Al-Fatihah, Al-Baqarah, Yasin)
+    # Uncomment if you want to preload popular surahs at startup:
+    # print("📖 Preloading popular surahs...")
+    # for surah_num in [1, 2, 36, 67, 78]:
+    #     await quran_preloader.ensure_surah_loaded(surah_num)
+    
+    # Skip old preload logic - No stats since nothing loaded yet
+    print("=" * 70)
+    print("✅ Backend Ready!")
+    print("   Quran Cache: Lazy loading mode (load on-demand)")
+    print("=" * 70)
 
-# Helper function for fast word lookup
-def get_expected_word(surah: int, ayah: int, word_index: int) -> str | None:
-    """Get expected word from Redis cache (1-5ms)"""
+# ✅ LAZY LOADING: Helper functions now async
+async def get_expected_word(surah: int, ayah: int, word_index: int) -> str | None:
+    """Get expected word from Redis cache with lazy load (1-5ms if cached)"""
     if quran_preloader:
-        return quran_preloader.get_word(surah, ayah, word_index)
+        return await quran_preloader.get_word(surah, ayah, word_index)
     return None
 
-def get_ayah_words_fast(surah: int, ayah: int, word_count: int) -> list[str]:
-    """Get all words for an ayah from Redis (5-10ms for 20 words)"""
+async def get_ayah_words_fast(surah: int, ayah: int, word_count: int) -> list[str]:
+    """Get all words for an ayah with lazy load (5-10ms if cached)"""
     if quran_preloader:
-        return quran_preloader.get_ayah_words(surah, ayah, word_count)
+        return await quran_preloader.get_ayah_words(surah, ayah, word_count)
     return []
 
 # Initialize audio quality and Tajweed services

@@ -25,6 +25,86 @@ class QuranPreloader:
         self.redis = redis_client
         self.supabase = supabase_client
     
+    async def ensure_surah_loaded(self, surah_num: int) -> bool:
+        """
+        ✅ LAZY LOADING: Load single surah on-demand
+        
+        Check if surah is in Redis:
+        - If YES → Return immediately (cache hit!)
+        - If NO → Load from Supabase → Save to Redis → Return
+        
+        This is called when user starts reciting a surah.
+        Next user reciting same surah gets instant cache hit!
+        
+        Args:
+            surah_num: Surah number (1-114)
+            
+        Returns:
+            True if surah is loaded (either from cache or fresh load)
+        """
+        if not self.redis.is_available():
+            print(f"⚠️ Redis not available, cannot load Surah {surah_num}")
+            return False
+        
+        # Check if already in Redis (CACHE HIT!)
+        key = f"quran-q:{surah_num}"
+        if self.redis.client.exists(key):
+            print(f"✅ Surah {surah_num} already in cache (instant!)")
+            return True
+        
+        # Not in cache, load from Supabase
+        print(f"📡 Loading Surah {surah_num} from Supabase (first time)...")
+        
+        try:
+            # Fetch only this surah's words from Supabase
+            response = self.supabase.table('words').select('*').eq('surah', surah_num).execute()
+            
+            if not response.data:
+                print(f"❌ No words found for Surah {surah_num}")
+                return False
+            
+            words_data = response.data
+            print(f"📥 Fetched {len(words_data)} words for Surah {surah_num}")
+            
+            # Organize words
+            surah_dict = {}
+            actual_words = 0
+            
+            for word_data in words_data:
+                ayah = word_data.get('ayah')
+                word_num = word_data.get('word')
+                text = word_data.get('text')
+                
+                if not all([ayah, word_num, text]):
+                    continue
+                
+                # Skip ayah number markers (pure digits)
+                if text and len(text) <= 3 and all(c in '٠١٢٣٤٥٦٧٨٩ ' for c in text.strip()):
+                    if any(c in '٠١٢٣٤٥٦٧٨٩' for c in text):
+                        continue
+                
+                location = f"{surah_num}:{ayah}:{word_num}"
+                surah_dict[location] = {
+                    "text": text,
+                    "surah": surah_num,
+                    "ayah": ayah,
+                    "word": word_num
+                }
+                actual_words += 1
+            
+            # Save to Redis
+            value = json.dumps(surah_dict, ensure_ascii=False)
+            self.redis.client.set(key, value)
+            
+            print(f"✅ Surah {surah_num} loaded to cache ({actual_words} words)")
+            return True
+            
+        except Exception as e:
+            print(f"❌ Error loading Surah {surah_num}: {e}")
+            import traceback
+            traceback.print_exc()
+            return False
+    
     async def load_quran_to_redis(self) -> bool:
         """
         Load all Quran words from Supabase to Redis
@@ -190,11 +270,14 @@ class QuranPreloader:
             traceback.print_exc()
             return False
     
-    def get_word(self, surah: int, ayah: int, word_index: int) -> Optional[str]:
+    async def get_word(self, surah: int, ayah: int, word_index: int) -> Optional[str]:
         """
-        Fast word lookup from Redis
+        ✅ LAZY LOADING: Get word with auto-load if needed
         
-        ✅ NEW: Reads from surah-based JSON (quran-q:1)
+        Fast word lookup from Redis:
+        1. Check if surah in cache
+        2. If not, load from Supabase (lazy load!)
+        3. Return word
         
         Args:
             surah: Surah number (1-114)
@@ -205,11 +288,14 @@ class QuranPreloader:
             Arabic text or None if not found
         
         Example:
-            >>> get_word(1, 1, 1)
+            >>> await get_word(1, 1, 1)
             'بِسْمِ'
         """
         if not self.redis.is_available():
             return None
+        
+        # ✅ LAZY LOAD: Ensure surah is in cache
+        await self.ensure_surah_loaded(surah)
         
         try:
             key = f"quran-q:{surah}"
@@ -227,11 +313,12 @@ class QuranPreloader:
             print(f"❌ Error getting word {surah}:{ayah}:{word_index}: {e}")
             return None
     
-    def get_ayah_words(self, surah: int, ayah: int, word_count: int) -> list[str]:
+    async def get_ayah_words(self, surah: int, ayah: int, word_count: int) -> list[str]:
         """
-        Get all words for an ayah (batch operation)
+        ✅ LAZY LOADING: Get all words for an ayah with auto-load
         
-        ✅ NEW: Reads from surah-based JSON (single GET operation)
+        Reads from surah-based JSON (single GET operation)
+        Auto-loads surah from Supabase if not in cache
         
         Args:
             surah: Surah number (1-114)
@@ -242,11 +329,14 @@ class QuranPreloader:
             List of Arabic words
         
         Example:
-            >>> get_ayah_words(1, 1, 4)
+            >>> await get_ayah_words(1, 1, 4)
             ['بِسْمِ', 'ٱللَّهِ', 'ٱلرَّحْمَـٰنِ', 'ٱلرَّحِيمِ']
         """
         if not self.redis.is_available():
             return []
+        
+        # ✅ LAZY LOAD: Ensure surah is in cache
+        await self.ensure_surah_loaded(surah)
         
         try:
             key = f"quran-q:{surah}"
