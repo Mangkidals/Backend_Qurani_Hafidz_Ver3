@@ -14,11 +14,11 @@ class RedisClient:
         if self.redis_url:
             try:
                 self.client = redis.from_url(self.redis_url, decode_responses=True)
-                print(f"✅ Redis Client initialized: {self.redis_url.split('@')[-1]}") # Log masked URL
+                print(f"Redis Client initialized: {self.redis_url.split('@')[-1]}") # Log masked URL
             except Exception as e:
-                print(f"❌ Failed to connect to Redis: {e}")
+                print(f"Failed to connect to Redis: {e}")
         else:
-            print("⚠️ REDIS_URL not found in environment variables")
+            print("REDIS_URL not found in environment variables")
 
     def is_available(self) -> bool:
         try:
@@ -40,7 +40,7 @@ class RedisClient:
             self.client.set(f"session:{session_id}", json.dumps(data), ex=ttl)
             return True
         except Exception as e:
-            print(f"❌ Redis save error: {e}")
+            print(f"Redis save error: {e}")
             return False
 
     def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
@@ -56,7 +56,7 @@ class RedisClient:
                 return json.loads(data)
             return None
         except Exception as e:
-            print(f"❌ Redis get error: {e}")
+            print(f"Redis get error: {e}")
             return None
 
     def delete_session(self, session_id: str):
@@ -65,7 +65,91 @@ class RedisClient:
         try:
             self.client.delete(f"session:{session_id}")
         except Exception as e:
-            print(f"❌ Redis delete error: {e}")
+            print(f"Redis delete error: {e}")
+    
+    # ✅ NEW: Surah-based word storage (1 JSON per surah)
+    def save_word_result(self, surah: int, ayah: int, word: int, status: str, similarity: float = 0.0, ttl: int = 86400):
+        """
+        Save word result to Redis using surah-based JSON storage.
+        Format: q:1 → {"1:1:0": {"status": "benar", "similarity": 0.6667, "timestamp": 1234567890}}
+        """
+        if not self.client:
+            return False
+        
+        try:
+            key = f"q:{surah}"
+            location = f"{surah}:{ayah}:{word}"
+            
+            # Get current surah data or create new
+            current_data = self.client.get(key)
+            surah_data = json.loads(current_data) if current_data else {}
+            
+            # Update word result
+            surah_data[location] = {
+                "status": status,
+                "similarity": similarity,
+                "timestamp": int(time.time())
+            }
+            
+            # Save back to Redis
+            self.client.set(key, json.dumps(surah_data), ex=ttl)
+            return True
+        except Exception as e:
+            print(f"Redis save word error: {e}")
+            return False
+    
+    def get_surah_results(self, surah: int) -> Dict[str, Any]:
+        """
+        Get all word results for a surah.
+        Returns: {"1:1:0": {"status": "benar", ...}, "1:1:1": {...}, ...}
+        """
+        if not self.client:
+            return {}
+        
+        try:
+            key = f"q:{surah}"
+            data = self.client.get(key)
+            return json.loads(data) if data else {}
+        except Exception as e:
+            print(f"Redis get surah error: {e}")
+            return {}
+    
+    def save_surah_results_batch(self, surah: int, word_status_map: Dict[int, Dict[int, str]], ttl: int = 86400):
+        """
+        Save multiple word results for a surah in one operation.
+        word_status_map format: {ayah: {word: status}}
+        Example: {1: {0: "benar", 1: "benar", 2: "salah"}, 2: {0: "benar"}}
+        """
+        if not self.client:
+            return False
+        
+        try:
+            key = f"q:{surah}"
+            surah_data = {}
+            
+            for ayah, words in word_status_map.items():
+                for word, status in words.items():
+                    location = f"{surah}:{ayah}:{word}"
+                    surah_data[location] = {
+                        "status": status,
+                        "timestamp": int(time.time())
+                    }
+            
+            self.client.set(key, json.dumps(surah_data), ex=ttl)
+            print(f"✅ Saved {len(surah_data)} words for surah {surah} to Redis")
+            return True
+        except Exception as e:
+            print(f"Redis batch save error: {e}")
+            return False
+    
+    def delete_surah_results(self, surah: int):
+        """Delete all word results for a surah."""
+        if not self.client:
+            return
+        try:
+            self.client.delete(f"q:{surah}")
+        except Exception as e:
+            print(f"Redis delete surah error: {e}")
 
 # Global instance
 redis_client = RedisClient()

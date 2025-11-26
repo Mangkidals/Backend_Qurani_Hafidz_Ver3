@@ -12,7 +12,7 @@ starlette==0.35.1
 python-multipart==0.0.9
 httptools==0.7.1
 watchfiles==1.1.0
-websockets==12.0
+websockets>=13.0  # Required for supabase realtime (asyncio module)
 
 # HTTP Client & Async
 httpx==0.26.0

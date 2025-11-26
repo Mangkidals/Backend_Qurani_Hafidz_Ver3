@@ -112,13 +112,13 @@ class RedisSessionManager:
         threshold: float = 0.55
     ) -> bool:
         """
-        Save word result as JSON object with full metadata
+        Save word result using surah-based JSON storage.
         
-        Key: {session_id}-q:{surah}:{ayah}:{word}  # ✅ NEW FORMAT
-        Value: JSON with status, similarity, timestamp, etc.
+        ✅ NEW FORMAT: q:surah → {"1:1:0": {"status": "benar", "similarity": 0.85, "timestamp": 123}}
+        All words for a surah stored in ONE JSON object.
         
         Args:
-            session_id: Session ID
+            session_id: Session ID (not used in key, but kept for API compatibility)
             surah: Surah number
             ayah: Ayah number
             word: Word index (0-based)
@@ -135,23 +135,23 @@ class RedisSessionManager:
             # Get status from similarity
             status = get_word_status(similarity, threshold)
             
-            # ✅ Save as JSON object with metadata (including key and location)
-            word_key = f"{session_id}-q:{surah}:{ayah}:{word}"  # ✅ NEW FORMAT
+            # ✅ NEW: Use q:surah as key (1 key per surah)
+            key = f"q:{surah}"
             location = f"{surah}:{ayah}:{word}"
             
-            word_data = {
-                "key": word_key,              # Full Redis key
-                "location": location,         # Short location format
+            # Get current surah data or create new
+            current_data = self.redis.client.get(key)
+            surah_data = json.loads(current_data) if current_data else {}
+            
+            # Update word result
+            surah_data[location] = {
                 "status": status,
                 "similarity": round(similarity, 4),
-                "word": word,
-                "ayah": ayah,
-                "surah": surah,
                 "timestamp": int(time.time())
             }
             
-            # Save as JSON string
-            self.redis.client.set(word_key, json.dumps(word_data), ex=self.ttl)
+            # Save back to Redis
+            self.redis.client.set(key, json.dumps(surah_data), ex=self.ttl)
             
             # Update session counters
             session_key = f"{session_id}-s"  # ✅ NEW FORMAT
@@ -209,12 +209,16 @@ class RedisSessionManager:
             print(f"❌ Failed to get session: {e}")
             return None
     
-    def get_word_results(self, session_id: str) -> List[Dict]:
+    def get_word_results(self, session_id: str, surah: Optional[int] = None) -> List[Dict]:
         """
-        Get all word results for a session (parse JSON values)
+        Get all word results from Redis.
+        
+        ✅ NEW: Scan all q:* keys (surah-based format).
+        If surah is provided, only get that specific surah.
         
         Args:
-            session_id: Session ID
+            session_id: Session ID (not used in new format, kept for API compatibility)
+            surah: Optional surah number to fetch specific surah data
         
         Returns:
             List of dicts with location, status, similarity, timestamp, etc.
@@ -223,49 +227,57 @@ class RedisSessionManager:
             return []
         
         try:
-            # Find all word keys for this session
-            pattern = f"{session_id}-q:*"  # ✅ NEW FORMAT
-            keys = self.redis.client.keys(pattern)
-            
             results = []
-            for key in keys:
-                # Parse location from key: {session_id}-q:{surah}:{ayah}:{word}
-                if isinstance(key, bytes):
-                    key = key.decode()
+            
+            if surah is not None:
+                # ✅ Efficient: Get specific surah data
+                key = f"q:{surah}"
+                data = self.redis.client.get(key)
+                if data:
+                    if isinstance(data, bytes):
+                        data = data.decode()
+                    
+                    surah_data = json.loads(data)
+                    for location, word_data in surah_data.items():
+                        # Parse location: "1:1:0" → surah=1, ayah=1, word=0
+                        parts = location.split(":")
+                        if len(parts) == 3:
+                            results.append({
+                                "location": location,
+                                "surah": int(parts[0]),
+                                "ayah": int(parts[1]),
+                                "word": int(parts[2]),
+                                "status": word_data.get("status", "pending"),
+                                "similarity": word_data.get("similarity", 0.0),
+                                "timestamp": word_data.get("timestamp", 0)
+                            })
+            else:
+                # ✅ Get all q:* keys (all surahs)
+                pattern = "q:*"
+                keys = self.redis.client.keys(pattern)
                 
-                parts = key.split(":")
-                if len(parts) == 4:
-                    _, surah, ayah, word = parts
-                    value = self.redis.client.get(key)
+                for key in keys:
+                    if isinstance(key, bytes):
+                        key = key.decode()
                     
-                    if isinstance(value, bytes):
-                        value = value.decode()
-                    
-                    # ✅ Try to parse as JSON (new format)
-                    try:
-                        word_data = json.loads(value)
-                        # ✅ NEW: Use data from JSON directly (already has all info)
-                        results.append({
-                            "key": word_data.get("key", key),
-                            "location": word_data.get("location", f"{surah}:{ayah}:{word}"),
-                            "surah": word_data.get("surah", int(surah)),
-                            "ayah": word_data.get("ayah", int(ayah)),
-                            "word": word_data.get("word", int(word)),
-                            "status": word_data.get("status", "pending"),
-                            "similarity": word_data.get("similarity", 0.0),
-                            "timestamp": word_data.get("timestamp", 0)
-                        })
-                    except json.JSONDecodeError:
-                        # ⚠️ Fallback: Old format (plain string "benar"/"salah")
-                        results.append({
-                            "location": f"{surah}:{ayah}:{word}",
-                            "surah": int(surah),
-                            "ayah": int(ayah),
-                            "word": int(word),
-                            "status": value,
-                            "similarity": 0.0,
-                            "timestamp": 0
-                        })
+                    data = self.redis.client.get(key)
+                    if data:
+                        if isinstance(data, bytes):
+                            data = data.decode()
+                        
+                        surah_data = json.loads(data)
+                        for location, word_data in surah_data.items():
+                            parts = location.split(":")
+                            if len(parts) == 3:
+                                results.append({
+                                    "location": location,
+                                    "surah": int(parts[0]),
+                                    "ayah": int(parts[1]),
+                                    "word": int(parts[2]),
+                                    "status": word_data.get("status", "pending"),
+                                    "similarity": word_data.get("similarity", 0.0),
+                                    "timestamp": word_data.get("timestamp", 0)
+                                })
             
             # Sort by location
             results.sort(key=lambda x: (x["surah"], x["ayah"], x["word"]))

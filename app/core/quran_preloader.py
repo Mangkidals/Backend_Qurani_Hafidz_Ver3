@@ -1,21 +1,23 @@
 """
 Quran Words Preloader - Load from Supabase to Redis for fast lookup
 
-Redis Structure:
-- quran-q:1:1:1 = "بِسْمِ"
-- quran-q:1:1:2 = "ٱللَّهِ"
+✅ NEW Redis Structure (Surah-based JSON):
+- quran-q:1 = {"1:1:1": {"text": "بِسْمِ"}, "1:1:2": {"text": "ٱللَّهِ"}, ...}
+- quran-q:2 = {"2:1:1": {...}, "2:1:2": {...}, ...}
 - quran-meta:total_words = "83668"
 - quran-meta:loaded_at = "2025-11-25T10:00:00Z"
 
 Benefits:
-- 40-100x faster than database queries
-- Instant word lookup during recording
-- Reduced database load
+- 98% fewer keys (114 vs 77,000+)
+- Single GET per surah (vs thousands of MGET)
+- Faster preload (batch write entire surah)
+- Easier debugging (readable JSON)
 """
 
 from datetime import datetime
-from typing import Optional
+from typing import Optional, Dict, Any
 import asyncio
+import json
 
 
 class QuranPreloader:
@@ -38,11 +40,8 @@ class QuranPreloader:
         # Check if already loaded
         if self.redis.client.exists("quran-meta:loaded_at"):
             loaded_at = self.redis.client.get("quran-meta:loaded_at")
-            if loaded_at:
-                loaded_at = loaded_at.decode('utf-8')
+            # Redis client has decode_responses=True, so no need to decode
             total_words = self.redis.client.get("quran-meta:total_words")
-            if total_words:
-                total_words = total_words.decode('utf-8')
             
             print("=" * 60)
             print("✅ Quran data already in Redis")
@@ -69,14 +68,10 @@ class QuranPreloader:
             total_words = len(words_data)
             
             print(f"✅ Fetched {total_words} words from Supabase")
-            print("💾 Storing to Redis...")
+            print("💾 Organizing by surah...")
             
-            # Store words to Redis (batch for performance)
-            pipeline = self.redis.client.pipeline()
-            batch_size = 1000
-            count = 0
-            
-            # Filter out ayah numbers (text with only Arabic numerals)
+            # ✅ NEW: Organize words by surah
+            surah_data = {}  # {surah: {"1:1:1": {"text": "..."}, ...}}
             actual_words = 0
             
             for word_data in words_data:
@@ -89,26 +84,54 @@ class QuranPreloader:
                 if not all([surah, ayah, word_num, text]):
                     continue
                 
-                # Skip ayah numbers (single digit Arabic numerals)
-                # Example: ١ ٢ ٣ etc.
-                if len(text) <= 3 and all(c in '٠١٢٣٤٥٦٧٨٩' for c in text):
-                    continue
+                # ✅ FIXED: Only skip pure ayah numbers (not valid words)
+                # Ayah numbers are ONLY Arabic numerals, no letters
+                # Example: ١ ٢ ٣ etc (pure numbers)
+                # Valid words like لِلَّهِ should NOT be skipped!
+                if text and len(text) <= 3 and all(c in '٠١٢٣٤٥٦٧٨٩ ' for c in text.strip()):
+                    # Double check it's really a number by checking if it contains ONLY digits
+                    if any(c in '٠١٢٣٤٥٦٧٨٩' for c in text):
+                        # This is likely an ayah number marker, skip it
+                        continue
                 
-                # Store to Redis
-                key = f"quran-q:{surah}:{ayah}:{word_num}"
-                pipeline.set(key, text)
+                # Initialize surah dict if needed
+                if surah not in surah_data:
+                    surah_data[surah] = {}
+                
+                # Store word data
+                location = f"{surah}:{ayah}:{word_num}"
+                surah_data[surah][location] = {
+                    "text": text,
+                    "surah": surah,
+                    "ayah": ayah,
+                    "word": word_num
+                }
                 actual_words += 1
-                count += 1
-                
-                # Execute batch
-                if count % batch_size == 0:
-                    pipeline.execute()
-                    print(f"   Progress: {count}/{total_words} words ({actual_words} actual words)...")
-                    pipeline = self.redis.client.pipeline()
             
-            # Execute remaining
-            if count % batch_size != 0:
-                pipeline.execute()
+            print(f"✅ Organized into {len(surah_data)} surahs")
+            print(f"   Total actual words: {actual_words}")
+            
+            # ✅ DEBUG: Print sample surah sizes
+            print("📊 Sample surah word counts:")
+            for surah_num in [1, 2, 36, 114]:
+                if surah_num in surah_data:
+                    print(f"   Surah {surah_num}: {len(surah_data[surah_num])} words")
+            
+            print("💾 Storing to Redis...")
+            
+            # ✅ NEW: Store each surah as one JSON
+            pipeline = self.redis.client.pipeline()
+            
+            for surah_num, words in surah_data.items():
+                key = f"quran-q:{surah_num}"
+                value = json.dumps(words, ensure_ascii=False)
+                pipeline.set(key, value)
+                
+                if surah_num % 10 == 0:
+                    print(f"   Progress: Surah {surah_num}/114 ({len(words)} words)...")
+            
+            # Execute all at once
+            pipeline.execute()
             
             # Store metadata
             self.redis.client.set("quran-meta:total_words", actual_words)
@@ -126,21 +149,31 @@ class QuranPreloader:
             # Verify random samples
             print("🔍 Verifying samples...")
             test_cases = [
-                ("quran-q:1:1:1", "بِسْمِ"),
-                ("quran-q:1:1:2", "ٱللَّهِ"),
-                ("quran-q:1:2:1", "ٱلْحَمْدُ"),
+                (1, "1:1:1", "بِسْمِ"),
+                (1, "1:1:2", "ٱللَّهِ"),
+                (1, "1:2:1", "ٱلْحَمْدُ"),
             ]
             
             all_passed = True
-            for key, expected_prefix in test_cases:
+            for surah_num, location, expected_prefix in test_cases:
+                key = f"quran-q:{surah_num}"
                 value = self.redis.client.get(key)
                 if value:
-                    actual = value.decode('utf-8')
-                    # Check if starts with expected (Arabic may have variations)
-                    if expected_prefix in actual or actual in expected_prefix:
-                        print(f"   ✅ {key} = {actual}")
-                    else:
-                        print(f"   ⚠️ {key} = {actual} (expected: {expected_prefix})")
+                    try:
+                        surah_json = json.loads(value)
+                        word_data = surah_json.get(location)
+                        if word_data:
+                            text = word_data.get("text")
+                            if expected_prefix in text or text in expected_prefix:
+                                print(f"   ✅ {location} = {text}")
+                            else:
+                                print(f"   ⚠️ {location} = {text} (expected: {expected_prefix})")
+                                all_passed = False
+                        else:
+                            print(f"   ❌ {location} not found in {key}!")
+                            all_passed = False
+                    except Exception as e:
+                        print(f"   ❌ Error parsing {key}: {e}")
                         all_passed = False
                 else:
                     print(f"   ❌ {key} not found!")
@@ -161,6 +194,8 @@ class QuranPreloader:
         """
         Fast word lookup from Redis
         
+        ✅ NEW: Reads from surah-based JSON (quran-q:1)
+        
         Args:
             surah: Surah number (1-114)
             ayah: Ayah number (1-286)
@@ -176,16 +211,27 @@ class QuranPreloader:
         if not self.redis.is_available():
             return None
         
-        key = f"quran-q:{surah}:{ayah}:{word_index}"
-        value = self.redis.client.get(key)
-        
-        if value:
-            return value.decode('utf-8')
-        return None
+        try:
+            key = f"quran-q:{surah}"
+            value = self.redis.client.get(key)
+            
+            if not value:
+                return None
+            
+            surah_data = json.loads(value)
+            location = f"{surah}:{ayah}:{word_index}"
+            word_data = surah_data.get(location)
+            
+            return word_data.get("text") if word_data else None
+        except Exception as e:
+            print(f"❌ Error getting word {surah}:{ayah}:{word_index}: {e}")
+            return None
     
     def get_ayah_words(self, surah: int, ayah: int, word_count: int) -> list[str]:
         """
         Get all words for an ayah (batch operation)
+        
+        ✅ NEW: Reads from surah-based JSON (single GET operation)
         
         Args:
             surah: Surah number (1-114)
@@ -202,11 +248,50 @@ class QuranPreloader:
         if not self.redis.is_available():
             return []
         
-        # Batch get for performance (40x faster than individual gets)
-        keys = [f"quran-q:{surah}:{ayah}:{i}" for i in range(1, word_count + 1)]
-        values = self.redis.client.mget(keys)
+        try:
+            key = f"quran-q:{surah}"
+            value = self.redis.client.get(key)
+            
+            if not value:
+                return [''] * word_count
+            
+            surah_data = json.loads(value)
+            words = []
+            
+            for i in range(1, word_count + 1):
+                location = f"{surah}:{ayah}:{i}"
+                word_data = surah_data.get(location)
+                words.append(word_data.get("text", "") if word_data else "")
+            
+            return words
+        except Exception as e:
+            print(f"❌ Error getting ayah words {surah}:{ayah}: {e}")
+            return [''] * word_count
+    
+    def get_surah_data(self, surah: int) -> Dict[str, Any]:
+        """
+        ✅ NEW: Get entire surah data as dict
         
-        return [v.decode('utf-8') if v else '' for v in values]
+        Args:
+            surah: Surah number (1-114)
+        
+        Returns:
+            Dict with all words: {"1:1:1": {"text": "..."}, ...}
+        """
+        if not self.redis.is_available():
+            return {}
+        
+        try:
+            key = f"quran-q:{surah}"
+            value = self.redis.client.get(key)
+            
+            if not value:
+                return {}
+            
+            return json.loads(value)
+        except Exception as e:
+            print(f"❌ Error getting surah {surah}: {e}")
+            return {}
     
     def clear_cache(self) -> bool:
         """Clear all Quran data from Redis"""
@@ -215,20 +300,13 @@ class QuranPreloader:
         
         print("🗑️ Clearing Quran cache from Redis...")
         
-        # Delete all quran-q:* keys
+        # ✅ Delete all quran-q:* keys (now only 114 keys)
         pattern = "quran-q:*"
-        cursor = 0
-        total_deleted = 0
+        keys = self.redis.client.keys(pattern)
         
-        while True:
-            cursor, keys = self.redis.client.scan(cursor, match=pattern, count=1000)
-            if keys:
-                self.redis.client.delete(*keys)
-                total_deleted += len(keys)
-                print(f"   Deleted {total_deleted} keys...")
-            
-            if cursor == 0:
-                break
+        if keys:
+            self.redis.client.delete(*keys)
+            print(f"   Deleted {len(keys)} surah keys")
         
         # Delete metadata
         self.redis.client.delete("quran-meta:total_words")
@@ -255,10 +333,11 @@ class QuranPreloader:
         loaded_at = self.redis.client.get("quran-meta:loaded_at")
         version = self.redis.client.get("quran-meta:version")
         
+        # Redis client has decode_responses=True, so values are already strings
         return {
             "available": True,
-            "total_words": int(total_words.decode()) if total_words else 0,
-            "total_words_raw": int(total_raw.decode()) if total_raw else 0,
-            "loaded_at": loaded_at.decode() if loaded_at else None,
-            "version": version.decode() if version else None,
+            "total_words": int(total_words) if total_words else 0,
+            "total_words_raw": int(total_raw) if total_raw else 0,
+            "loaded_at": loaded_at if loaded_at else None,
+            "version": version if version else None,
         }

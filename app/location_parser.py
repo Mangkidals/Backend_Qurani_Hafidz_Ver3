@@ -204,12 +204,29 @@ class LocationParser:
                 
                 # Check if dict has surah/ayah/word keys
                 if "surah" in location_input:
-                    word = location_input.get("word", location_input.get("position", 0))
-                    return Location.from_components(
-                        surah=int(location_input["surah"]),
-                        ayah=int(location_input.get("ayah", 1)),
-                        word=int(word)
-                    )
+                    surah_val = location_input.get("surah")
+                    ayah_val = location_input.get("ayah")
+                    word_val = location_input.get("word", location_input.get("position", 0))
+                    
+                    # ✅ Validate surah is not None
+                    if surah_val is None:
+                        print("⚠️ LocationParser: surah is None")
+                        return None
+                    
+                    # Convert to int with defaults
+                    try:
+                        surah = int(surah_val)
+                        ayah = int(ayah_val) if ayah_val is not None else 1
+                        word = int(word_val) if word_val is not None else 0
+                        
+                        return Location.from_components(
+                            surah=surah,
+                            ayah=ayah,
+                            word=word
+                        )
+                    except (ValueError, TypeError) as e:
+                        print(f"⚠️ LocationParser: conversion error - {e}")
+                        return None
             
             elif isinstance(location_input, int):
                 # Treat as surah number only
@@ -217,7 +234,8 @@ class LocationParser:
             
             return None
             
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError) as e:
+            print(f"⚠️ LocationParser.parse() exception: {e}")
             return None
     
     @staticmethod
