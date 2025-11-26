@@ -30,31 +30,25 @@ class SupabaseClient:
         errors: float,
         skipped: float,
         position: int = 0,
-        word_status_map: dict = None,
+        verse_status: dict = None,
         tartib_status: dict = None,
         tartib_stats: dict = None,
-        user_uuid: str = None,
-        user_email: str = None,
-        status: str = "completed",
     ) -> Optional[dict]:
         """
         Save recitation session to Supabase live_sessions table
-        
+        z
         Args:
             session_id: Unique session identifier
-            user_id: User identifier (text, for backward compatibility)
+            user_id: User identifier (use 'anonymous' for now)
             surah_id: Surah number
             ayah: Current ayah number
             matched: Percentage of matched words
             errors: Percentage of errors
             skipped: Percentage of skipped words
-            position: Current word position (0-based index)
-            word_status_map: Dictionary with word results from Redis {ayah: {word_index: "benar"/"salah"}}
+            position: Current position in recitation
+            verse_status: Dictionary mapping ayah numbers to permanent status
             tartib_status: Dictionary mapping ayah numbers to tartib evaluation (correct/skipped/unread)
             tartib_stats: Statistics for tartib evaluation (correct, skipped, total counts)
-            user_uuid: UUID from auth.users (for authenticated users)
-            user_email: User email from auth
-            status: Session status (paused/stopped/completed)
         
         Returns:
             Response data or None if failed
@@ -65,46 +59,27 @@ class SupabaseClient:
         
         try:
             async with httpx.AsyncClient() as client:
-                # ✅ FIX: Use email if available
-                display_user_id = user_email or user_id or "anonymous"
-                
-                payload = {
-                    "session_id": session_id,
-                    "user_id": display_user_id,
-                    "surah_id": surah_id,
-                    "ayah": ayah,
-                    "position": position,
-                    "mode": "surah",
-                    "data": {
-                        "matched": matched,
-                        "errors": errors,
-                        "skipped": skipped,
-                        "word_status_map": word_status_map or {},
-                        "tartib_status": tartib_status or {},
-                        "tartib_stats": tartib_stats or {}
-                    },
-                    "status": status
-                }
-                
-                if user_uuid:
-                    payload["user_uuid"] = user_uuid
-                    print(f"💾 Saving session: {user_email} ({user_uuid})")
-                else:
-                    print(f"💾 Saving anonymous session")
-                
-                # ✅ UPSERT: Update if session_id exists, insert if not
-                # Use DELETE + INSERT approach for guaranteed upsert
-                # First, try to delete existing session with same session_id
-                delete_response = await client.delete(
-                    f"{self.supabase_url}/rest/v1/live_sessions?session_id=eq.{session_id}",
-                    headers=self.headers
-                )
-                
-                # Then insert the new/updated session
+                # Save to live_sessions table
                 response = await client.post(
                     f"{self.supabase_url}/rest/v1/live_sessions",
                     headers=self.headers,
-                    json=payload
+                    json={
+                        "session_id": session_id,
+                        "user_id": user_id,
+                        "surah_id": surah_id,
+                        "ayah": ayah,
+                        "position": position,
+                        "mode": "surah",
+                        "data": {
+                            "matched": matched,
+                            "errors": errors,
+                            "skipped": skipped,
+                            "verse_status": verse_status or {},
+                            "tartib_status": tartib_status or {},
+                            "tartib_stats": tartib_stats or {}
+                        },
+                        "status": "completed"
+                    }
                 )
                 
                 if response.status_code in [200, 201]:
@@ -125,8 +100,7 @@ class SupabaseClient:
         self,
         session_id: str,
         transcript: str,
-        is_final: bool = False,
-        user_uuid: str = None
+        is_final: bool = False
     ) -> Optional[dict]:
         """
         Save transcript to transcript_logs table
@@ -136,18 +110,14 @@ class SupabaseClient:
         
         try:
             async with httpx.AsyncClient() as client:
-                payload = {
-                    "session_id": session_id,
-                    "transcript": transcript,
-                    "is_final": is_final
-                }
-                if user_uuid:
-                    payload["user_uuid"] = user_uuid
-                
                 response = await client.post(
                     f"{self.supabase_url}/rest/v1/transcript_logs",
                     headers=self.headers,
-                    json=payload
+                    json={
+                        "session_id": session_id,
+                        "transcript": transcript,
+                        "is_final": is_final
+                    }
                 )
                 
                 if response.status_code in [200, 201]:

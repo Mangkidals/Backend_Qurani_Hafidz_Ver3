@@ -15,34 +15,18 @@ class WordProcessor:
         
     async def load_ayah_words(self, surah_number: int, ayah_number: int):
         """Load reference words for specific ayah"""
-        try:
-            print(f"[WordProcessor] Loading ayah {ayah_number} from surah {surah_number}...")
-            verses = await self.aligner.get_surah_verses(surah_number)
-            
-            if not verses:
-                print(f"❌ [WordProcessor] No verses returned for surah {surah_number}")
-                return []
-            
-            if ayah_number > len(verses):
-                print(f"❌ [WordProcessor] Ayah {ayah_number} out of range (surah has {len(verses)} verses)")
-                return []
-            
+        verses = await self.aligner.get_surah_verses(surah_number)
+        
+        if verses and ayah_number <= len(verses):
             ayah_data = verses[ayah_number - 1]
             self.reference_words = ayah_data.get("words", [])
             self.current_ayah = ayah_number
             self.current_word_index = 0
             
-            print(f"✅ [WordProcessor] Loaded {len(self.reference_words)} words for ayah {ayah_number}")
-            if self.reference_words:
-                print(f"   First word: {self.reference_words[0]}")
-            
+            print(f"[WordProcessor] Loaded {len(self.reference_words)} words for ayah {ayah_number}")
             return self.reference_words
-            
-        except Exception as e:
-            print(f"❌ [WordProcessor] ERROR loading ayah words: {e}")
-            import traceback
-            traceback.print_exc()
-            return []
+        
+        return []
     
     def process_word(self, transcribed_word: str) -> Dict:
         """

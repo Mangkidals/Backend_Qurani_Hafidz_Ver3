@@ -40,49 +40,26 @@ class TextAligner:
                 # Try different possible column names for word position
                 possible_columns = ['location', 'position', 'word_number', 'id']
                 response = None
-                data = []  # Initialize data list
                 
                 for position_col in possible_columns:
                     try:
-                        # ✅ FIX: Fetch ALL words using pagination (Supabase has 1000 row default limit)
-                        all_data = []
-                        offset = 0
-                        limit = 1000  # Fetch in batches of 1000
+                        # IMPORTANT: Add limit parameter to fetch ALL words (default is 1000)
+                        response = await client.get(
+                            f"{self.supabase_url}/rest/v1/words?surah=eq.{surah_number}&select=*&order=ayah.asc,{position_col}.asc&limit=10000",
+                            headers=self.headers
+                        )
                         
-                        while True:
-                            response = await client.get(
-                                f"{self.supabase_url}/rest/v1/words?surah=eq.{surah_number}&select=*&order=ayah.asc,{position_col}.asc&limit={limit}&offset={offset}",
-                                headers=self.headers
-                            )
-                            
-                            if response.status_code == 200:
-                                batch = response.json()
-                                if not batch:  # No more data
-                                    break
-                                
-                                all_data.extend(batch)
-                                print(f"📦 Backend: Fetched batch at offset {offset}, got {len(batch)} words (total: {len(all_data)})")
-                                
-                                if len(batch) < limit:  # Last batch (partial)
-                                    break
-                                
-                                offset += limit
-                            else:
-                                print(f"❌ Backend: Failed with '{position_col}' at offset {offset}: {response.status_code}")
-                                break
-                        
-                        if all_data:
-                            print(f"✅ Backend: Success with column '{position_col}', total words: {len(all_data)}")
-                            data = all_data
-                            response = type('Response', (), {'status_code': 200})()  # Mock response
+                        if response.status_code == 200:
+                            print(f"✅ Backend: Success with column '{position_col}'")
                             break
-                        
+                        else:
+                            print(f"❌ Backend: Failed with '{position_col}': {response.status_code}")
                     except Exception as e:
                         print(f"❌ Backend: Error with '{position_col}': {e}")
                         continue
                 
-                if response and response.status_code == 200 and data:
-                    # data is already set from pagination loop above
+                if response and response.status_code == 200:
+                    data = response.json()
                     
                     # Debug: print structure of first word
                     if data:
@@ -117,36 +94,23 @@ class TextAligner:
                             "no_tashkeel": self.normalize_arabic(full_text, mode="strict")
                         })
                     
-                    # Debug: print raw data count
-                    print(f"📊 Backend: Received {len(data)} words from database")
-                    print(f"📊 Backend: Grouped into {len(verses)} verses")
-                    
-                    # Debug: check ayah numbers
-                    if verses:
-                        ayah_numbers = [v['number'] for v in verses]
-                        print(f"📊 Backend: Ayah range: {min(ayah_numbers)} to {max(ayah_numbers)}")
-                        print(f"📊 Backend: First 5 ayah numbers: {ayah_numbers[:5]}")
-                    
                     # Debug: print first few verses
                     print(f"✅ Backend loaded {len(verses)} verses for Surah {surah_number}")
                     for v in verses[:3]:
                         preview = v['text'][:50] if len(v['text']) > 50 else v['text']
                         print(f"  📖 Ayah {v['number']}: {preview}...")
                     
-                    # ✅ FIX: Handle Bismillah properly
-                    # Check if first verse (ayah 0 or 1) is ONLY Bismillah
+                    # Handle Bismillah based on surah
+                    # Surah 1 (Al-Fatihah): Bismillah is ayah 1, keep it
+                    # Surah 9 (At-Taubah): No Bismillah
+                    # Others: Bismillah is separate, remove and renumber
                     if surah_number not in [1, 9] and verses:
-                        first_verse = verses[0]
-                        # Check if first verse is ONLY Bismillah (not part of actual ayah)
-                        if first_verse['number'] == 0 or (
-                            first_verse['text'].strip() == 'بِسۡمِ ٱللَّهِ ٱلرَّحۡمَٰنِ ٱلرَّحِيمِ' or
-                            first_verse['text'].strip() == 'بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ'
-                        ):
-                            print(f"🔧 Backend: Removing standalone Bismillah (ayah {first_verse['number']})")
+                        if 'بِسۡمِ ٱللَّهِ' in verses[0]['text']:
+                            print(f"Backend: Removing Bismillah from Surah {surah_number}")
                             verses = verses[1:]
-                            # DON'T renumber - ayah numbers from DB are correct!
-                        else:
-                            print(f"ℹ️ Backend: First verse (ayah {first_verse['number']}) is not standalone Bismillah, keeping it")
+                            # Renumber
+                            for v in verses:
+                                v['number'] = v['number'] - 1
                     
                     self.cache[surah_number] = verses
                     return verses
@@ -163,30 +127,13 @@ class TextAligner:
         """Fallback: Load from m10_quran_ayah table"""
         try:
             async with httpx.AsyncClient() as client:
-                # ✅ FIX: Fetch with pagination for fallback table too
-                all_data = []
-                offset = 0
-                limit = 1000
+                response = await client.get(
+                    f"{self.supabase_url}/rest/v1/m10_quran_ayah?surah_id=eq.{surah_number}&select=*&order=ayah.asc",
+                    headers=self.headers
+                )
                 
-                while True:
-                    response = await client.get(
-                        f"{self.supabase_url}/rest/v1/m10_quran_ayah?surah_id=eq.{surah_number}&select=*&order=ayah.asc&limit={limit}&offset={offset}",
-                        headers=self.headers
-                    )
-                    
-                    if response.status_code == 200:
-                        batch = response.json()
-                        if not batch:
-                            break
-                        all_data.extend(batch)
-                        if len(batch) < limit:
-                            break
-                        offset += limit
-                    else:
-                        break
-                
-                if all_data:
-                    data = all_data
+                if response.status_code == 200:
+                    data = response.json()
                     verses = []
                     
                     for ayah in data:
@@ -282,14 +229,7 @@ class TextAligner:
         str1_normalized = self.normalize_arabic(str1, mode=mode)
         str2_normalized = self.normalize_arabic(str2, mode=mode)
         
-        ratio = SequenceMatcher(None, str1_normalized, str2_normalized).ratio()
-        
-        # Debug logging untuk similarity rendah
-        if ratio < 0.3:
-            print(f"  🔍 LOW SIMILARITY: '{str1}' vs '{str2}'")
-            print(f"     Normalized: '{str1_normalized}' vs '{str2_normalized}' → {ratio:.2f}")
-        
-        return ratio
+        return SequenceMatcher(None, str1_normalized, str2_normalized).ratio()
     
     async def get_surah_verses(self, surah_number: int) -> List[Dict]:
         """Get verses for a specific surah"""
@@ -318,10 +258,10 @@ class TextAligner:
                 trans_word = transcribed_words[i]
                 similarity = self.calculate_similarity(trans_word, ref_word)
                 
-                # Determine status based on similarity threshold (LOWERED for easier matching)
-                if similarity >= 0.35:
+                # Determine status based on similarity threshold
+                if similarity >= 0.5:
                     status = "matched"
-                elif similarity >= 0.20:
+                elif similarity >= 0.25:
                     status = "mismatched"
                 else:
                     status = "skipped"
@@ -382,10 +322,10 @@ class TextAligner:
         # Calculate similarity
         similarity = self.calculate_similarity(trans_norm, exp_norm)
         
-        # Determine status based on threshold (LOWERED for easier matching)
-        if similarity >= 0.50:
+        # Determine status based on threshold
+        if similarity >= 0.85:
             status = "correct"
-        elif similarity >= 0.30:
+        elif similarity >= 0.60:
             status = "close"  # Hampir benar, bisa retry
         else:
             status = "incorrect"

@@ -1,0 +1,91 @@
+=== DIRECT DOWNLOAD LINKS ===
+
+🔥 PyTorch (CUDA 12.4) - Large Files
+=====================================
+torch 2.6.0+cu124 (~2.4GB):
+https://download.pytorch.org/whl/cu124/torch-2.6.0%2Bcu124-cp312-cp312-win_amd64.whl
+
+torchvision 0.21.0+cu124 (~6MB):
+https://download.pytorch.org/whl/cu124/torchvision-0.21.0%2Bcu124-cp312-cp312-win_amd64.whl
+
+torchaudio 2.6.0+cu124 (~4MB):
+https://download.pytorch.org/whl/cu124/torchaudio-2.6.0%2Bcu124-cp312-cp312-win_amd64.whl
+
+
+📦 Other Packages (PyPI)
+========================
+fastapi:
+https://pypi.org/project/fastapi/0.109.0/#files
+
+uvicorn:
+https://pypi.org/project/uvicorn/0.27.0/#files
+
+websockets:
+https://pypi.org/project/websockets/12.0/#files
+
+python-multipart:
+https://pypi.org/project/python-multipart/0.0.9/#files
+
+transformers:
+https://pypi.org/project/transformers/4.36.0/#files
+
+accelerate:
+https://pypi.org/project/accelerate/#files
+
+librosa:
+https://pypi.org/project/librosa/0.10.1/#files
+
+soundfile:
+https://pypi.org/project/soundfile/0.12.1/#files
+
+numpy:
+https://pypi.org/project/numpy/1.26.3/#files
+
+httpx:
+https://pypi.org/project/httpx/0.26.0/#files
+
+python-dotenv:
+https://pypi.org/project/python-dotenv/1.0.1/#files
+
+supabase:
+https://pypi.org/project/supabase/#files
+
+
+🤖 Tarteel Whisper AI Model
+============================
+Model auto-download dari Hugging Face saat backend pertama kali jalan.
+
+Manual download (optional):
+https://huggingface.co/tarteel-ai/whisper-base-ar-quran
+
+
+📝 Installation Command
+=======================
+Setelah download semua .whl files:
+
+cd D:\Flutter_Project\Qurani\Cuda_Qurani\backend_cuda_qurani
+.\venv\Scripts\Activate.ps1
+
+pip install torch-2.6.0+cu124-cp312-cp312-win_amd64.whl
+pip install torchvision-0.21.0+cu124-cp312-cp312-win_amd64.whl
+pip install torchaudio-2.6.0+cu124-cp312-cp312-win_amd64.whl
+pip install fastapi-0.109.0-py3-none-any.whl
+pip install uvicorn-0.27.0-py3-none-any.whl
+pip install websockets-12.0-cp312-cp312-win_amd64.whl
+pip install python_multipart-0.0.9-py3-none-any.whl
+pip install transformers-4.36.0-py3-none-any.whl
+pip install accelerate-1.10.1-py3-none-any.whl
+pip install librosa-0.10.1-py3-none-any.whl
+pip install soundfile-0.12.1-py2.py3-none-win_amd64.whl
+pip install numpy-1.26.3-cp312-cp312-win_amd64.whl
+pip install httpx-0.26.0-py3-none-any.whl
+pip install python_dotenv-1.0.1-py3-none-any.whl
+pip install supabase (or download from PyPI)
+
+
+💡 Tips
+=======
+1. PyTorch files paling besar - download dulu
+2. Untuk PyPI packages, klik link → pilih .whl untuk Windows cp312
+3. Tarteel model (~290MB) akan auto-download saat backend pertama kali jalan
+4. Pastikan Python version: 3.12
