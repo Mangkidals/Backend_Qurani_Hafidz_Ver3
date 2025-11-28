@@ -6,20 +6,14 @@ Redis Structure:
    Example: 1763962863-s (session ID first, then -s)
    - id, user_id, setoran, ke, location, benar_count, salah_count, total_words, status, created, updated
 
-2. Word Results: {session_id}-q:{surah}:{ayah}:{word} (STRING)
-   Example: 1763962863-q:1:1:4 (session ID first, then -q)
-   - Value: JSON object with complete metadata INCLUDING location key
+2. Word Results: {session_id}-results:{surah} (STRING - JSON per surah)
+   Example: 1763962863-results:1 (session ID first, then -results:surah)
+   - Value: JSON object with all words for that surah
    - Example: {
-       "key": "1763962863-q:1:1:4",
-       "location": "1:1:4",
-       "status": "benar",
-       "similarity": 0.78,
-       "word": 4,
-       "ayah": 1,
-       "surah": 1,
-       "timestamp": 1234567890
+       "1:1:1": {"status": "benar", "similarity": 0.78, "timestamp": 1234567890},
+       "1:1:2": {"status": "salah", "similarity": 0.45, "timestamp": 1234567891}
      }
-   - Self-contained: All info in JSON, no need to parse key
+   - Each session has its own results (isolated per user/session)
 
 TTL: 24 hours for both
 """
@@ -112,13 +106,13 @@ class RedisSessionManager:
         threshold: float = 0.55
     ) -> bool:
         """
-        Save word result using surah-based JSON storage.
+        Save word result using session-specific surah-based JSON storage.
         
-        ✅ NEW FORMAT: q:surah → {"1:1:0": {"status": "benar", "similarity": 0.85, "timestamp": 123}}
-        All words for a surah stored in ONE JSON object.
+        ✅ FORMAT: {session_id}-results:{surah} → {"1:1:1": {"status": "benar", "similarity": 0.85, "timestamp": 123}}
+        All words for a surah stored in ONE JSON object, per session (isolated).
         
         Args:
-            session_id: Session ID (not used in key, but kept for API compatibility)
+            session_id: Session ID (used in key for isolation)
             surah: Surah number
             ayah: Ayah number
             word: Word index (0-based)
@@ -135,8 +129,8 @@ class RedisSessionManager:
             # Get status from similarity
             status = get_word_status(similarity, threshold)
             
-            # ✅ NEW: Use q:surah as key (1 key per surah)
-            key = f"q:{surah}"
+            # ✅ FIXED: Use {session_id}-results:{surah} for session isolation
+            key = f"{session_id}-results:{surah}"
             location = f"{surah}:{ayah}:{word}"
             
             # Get current surah data or create new
@@ -211,13 +205,13 @@ class RedisSessionManager:
     
     def get_word_results(self, session_id: str, surah: Optional[int] = None) -> List[Dict]:
         """
-        Get all word results from Redis.
+        Get all word results from Redis for a specific session.
         
-        ✅ NEW: Scan all q:* keys (surah-based format).
+        ✅ FIXED: Uses {session_id}-results:{surah} format for session isolation.
         If surah is provided, only get that specific surah.
         
         Args:
-            session_id: Session ID (not used in new format, kept for API compatibility)
+            session_id: Session ID (used to get session-specific results)
             surah: Optional surah number to fetch specific surah data
         
         Returns:
@@ -230,8 +224,8 @@ class RedisSessionManager:
             results = []
             
             if surah is not None:
-                # ✅ Efficient: Get specific surah data
-                key = f"q:{surah}"
+                # ✅ Efficient: Get specific surah data for this session
+                key = f"{session_id}-results:{surah}"
                 data = self.redis.client.get(key)
                 if data:
                     if isinstance(data, bytes):
@@ -252,8 +246,8 @@ class RedisSessionManager:
                                 "timestamp": word_data.get("timestamp", 0)
                             })
             else:
-                # ✅ Get all q:* keys (all surahs)
-                pattern = "q:*"
+                # ✅ Get all results for this session (all surahs)
+                pattern = f"{session_id}-results:*"
                 keys = self.redis.client.keys(pattern)
                 
                 for key in keys:
@@ -359,11 +353,11 @@ class RedisSessionManager:
         
         try:
             # Delete session metadata
-            session_key = f"{session_id}-s"  # ✅ NEW FORMAT
+            session_key = f"{session_id}-s"
             self.redis.client.delete(session_key)
             
-            # Delete all word results
-            pattern = f"{session_id}-q:*"  # ✅ NEW FORMAT
+            # Delete all word results for this session
+            pattern = f"{session_id}-results:*"
             keys = self.redis.client.keys(pattern)
             if keys:
                 self.redis.client.delete(*keys)
