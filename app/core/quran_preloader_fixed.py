@@ -1,16 +1,11 @@
 """
 Quran Words Preloader - FIXED VERSION with pagination and better error handling
 
-✅ FIXES:
-1. Proper pagination (Supabase limit = 1000 rows per request)
-2. Better filtering logic (don't skip valid short words)
-3. Per-surah loading with verification
-4. Comprehensive logging
-5. Error recovery
-
 Redis Structure:
-- quran-q:1 = {"1:1:1": {"text": "بِسْمِ"}, ...}
+- quran-q:{surah} = {"1:1:1": {"text": "...", "surah": 1, "ayah": 1, "word": 1}, ...}
 - quran-meta:total_words = "77430"
+- quran-meta:loaded_at = "2025-01-01T00:00:00"
+- quran-meta:version = "2.0-fixed"
 """
 
 from datetime import datetime
@@ -18,12 +13,25 @@ from typing import Optional, Dict, Any, List
 import asyncio
 import json
 import time
+import os
+import httpx
+from dotenv import load_dotenv
+
+load_dotenv()
 
 
 class QuranPreloaderFixed:
-    def __init__(self, redis_client, supabase_client):
+    def __init__(self, redis_client, supabase_client=None):
         self.redis = redis_client
-        self.supabase = supabase_client
+        
+        # Use direct httpx for Supabase API (not supabase-py)
+        self.supabase_url = os.getenv("SUPABASE_URL", "")
+        self.service_key = os.getenv("SUPABASE_SERVICE_KEY", "")
+        self.headers = {
+            "apikey": self.service_key,
+            "Authorization": f"Bearer {self.service_key}",
+            "Content-Type": "application/json"
+        }
         
         # Expected ayah counts per surah
         self.AYAH_COUNTS = [
@@ -81,7 +89,7 @@ class QuranPreloaderFixed:
         force_reload: bool = False
     ) -> Dict[str, Any]:
         """
-        Load single surah from Supabase with pagination
+        Load single surah from Supabase with pagination using httpx
         
         Args:
             surah_num: Surah number (1-114)
@@ -100,62 +108,75 @@ class QuranPreloaderFixed:
                 data = self.redis.client.get(key)
                 return json.loads(data) if data else {}
         
+        if not self.supabase_url or not self.service_key:
+            print(f"  [ERROR] Supabase not configured")
+            return {}
+        
         surah_dict = {}
         offset = 0
         limit = 1000
         total_fetched = 0
         
-        while True:
-            # Fetch batch with pagination
-            try:
-                response = self.supabase.table('words')\
-                    .select('*')\
-                    .eq('surah', surah_num)\
-                    .order('ayah.asc,word.asc')\
-                    .range(offset, offset + limit - 1)\
-                    .execute()
-                
-                if not response.data or len(response.data) == 0:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            while True:
+                # Fetch batch with pagination using REST API
+                try:
+                    url = (
+                        f"{self.supabase_url}/rest/v1/words?"
+                        f"surah=eq.{surah_num}"
+                        f"&select=surah,ayah,word,text"
+                        f"&order=ayah.asc,word.asc"
+                        f"&offset={offset}&limit={limit}"
+                    )
+                    
+                    response = await client.get(url, headers=self.headers)
+                    
+                    if response.status_code != 200:
+                        print(f"  [ERROR] HTTP {response.status_code}: {response.text[:100]}")
+                        break
+                    
+                    data = response.json()
+                    
+                    if not data or len(data) == 0:
+                        break
+                    
+                    batch_size = len(data)
+                    total_fetched += batch_size
+                    
+                    # Process batch
+                    for word_data in data:
+                        ayah = word_data.get('ayah')
+                        word_num = word_data.get('word')
+                        text = word_data.get('text')
+                        
+                        # Validate fields
+                        if not text:
+                            continue
+                        
+                        if ayah is None or word_num is None:
+                            continue
+                        
+                        # Skip ayah number markers
+                        if self._is_ayah_number(text):
+                            continue
+                        
+                        location = f"{surah_num}:{ayah}:{word_num}"
+                        surah_dict[location] = {
+                            "text": text,
+                            "surah": surah_num,
+                            "ayah": ayah,
+                            "word": word_num
+                        }
+                    
+                    # Check if more data available
+                    if batch_size < limit:
+                        break  # Last batch
+                    
+                    offset += limit
+                    
+                except Exception as e:
+                    print(f"  [ERROR] Failed at offset {offset}: {e}")
                     break
-                
-                batch_size = len(response.data)
-                total_fetched += batch_size
-                
-                # Process batch
-                for word_data in response.data:
-                    ayah = word_data.get('ayah')
-                    word_num = word_data.get('word')
-                    text = word_data.get('text')
-                    
-                    # Validate fields
-                    if not text:
-                        continue
-                    
-                    # Allow ayah=0, word=0 (valid in some Quran data)
-                    if ayah is None or word_num is None:
-                        continue
-                    
-                    # Skip ayah number markers
-                    if self._is_ayah_number(text):
-                        continue
-                    
-                    location = f"{surah_num}:{ayah}:{word_num}"
-                    surah_dict[location] = {
-                        "text": text,
-                        "surah": surah_num,
-                        "ayah": ayah,
-                        "word": word_num
-                    }
-                
-                # Check if more data available
-                if batch_size < limit:
-                    break  # Last batch
-                
-                offset += limit
-                
-            except Exception as e:
-                print(f"  [ERROR] Failed at offset {offset}: {e}")
-                break
         
         print(f"  [OK] Fetched {total_fetched} rows, saved {len(surah_dict)} words")
         

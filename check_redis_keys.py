@@ -1,10 +1,13 @@
 """
-Quick script to check Redis keys status
+Check Redis keys status
+
+Key Format (LAZY LOADING per session):
+- {session_id}-q : Quran data for that session (only the surah being recited)
+- {session_id}-s : Session metadata (user, surah, status, etc.)
 """
 import sys
-import os
+import json
 
-# Fix Windows console encoding
 if sys.platform == 'win32':
     sys.stdout.reconfigure(encoding='utf-8')
 
@@ -16,70 +19,52 @@ print("=" * 60)
 
 if not redis_client.is_available():
     print("[ERROR] Redis not available!")
-    print("   Make sure Redis is running and REDIS_URL is set in .env")
     exit(1)
 
 print("[OK] Redis connection OK")
 print()
 
-# Check Quran cache keys
-quran_keys = redis_client.client.keys('quran-q:*')
-print(f"Quran Cache Keys (quran-q:*): {len(quran_keys)}")
-if quran_keys:
-    print(f"   Sample: {quran_keys[:3]}")
-    # Check content of first key
-    sample_key = quran_keys[0]
-    sample_data = redis_client.client.get(sample_key)
-    if sample_data:
-        import json
-        data = json.loads(sample_data)
-        print(f"   {sample_key} has {len(data)} words")
-else:
-    print("   ⚠️ NO QURAN CACHE FOUND!")
-    print("   → Need to run: python reload_quran_cache.py")
+# Check session Quran data keys (*-q)
+q_keys = redis_client.client.keys('*-q')
+print(f"[Q] Session Quran Data (*-q): {len(q_keys)} keys")
+if q_keys:
+    for key in q_keys[:5]:
+        data = redis_client.client.get(key)
+        if data:
+            parsed = json.loads(data)
+            print(f"    {key}: {len(parsed)} words")
 
 print()
 
-# Check session keys
-session_keys = redis_client.client.keys('*-s')
-print(f"👤 Session Keys (*-s): {len(session_keys)}")
-if session_keys:
-    print(f"   Sample: {session_keys[:3]}")
+# Check session metadata keys (*-s)
+s_keys = redis_client.client.keys('*-s')
+print(f"[S] Session Metadata (*-s): {len(s_keys)} keys")
+if s_keys:
+    for key in s_keys[:5]:
+        data = redis_client.client.hgetall(key)
+        if data:
+            surah = data.get('surah', '?')
+            status = data.get('status', '?')
+            print(f"    {key}: surah={surah}, status={status}")
 
 print()
 
-# Check result keys
-result_keys = redis_client.client.keys('*-result:*')
-print(f"📝 Result Keys (*-result:*): {len(result_keys)}")
-if result_keys:
-    print(f"   Sample: {result_keys[:3]}")
+# Check OLD format keys (should not exist)
+old_quran_keys = redis_client.client.keys('quran-q:*')
+old_result_keys = redis_client.client.keys('*-results:*')
 
-print()
-
-# Check old format keys (if any)
-old_q_keys = redis_client.client.keys('q:*')
-print(f"⚠️ Old Format Keys (q:*): {len(old_q_keys)}")
-if old_q_keys:
-    print(f"   Sample: {old_q_keys[:3]}")
-    print("   → These should be per-session (session_id-result:*)")
+if old_quran_keys:
+    print(f"[!] OLD FORMAT (quran-q:*): {len(old_quran_keys)} keys - should be removed")
+if old_result_keys:
+    print(f"[!] OLD FORMAT (*-results:*): {len(old_result_keys)} keys - should be removed")
 
 print()
 print("=" * 60)
 print("SUMMARY:")
 print("=" * 60)
-print(f"✅ Quran Cache (quran-q:*): {len(quran_keys)} keys")
-print(f"✅ Sessions (*-s): {len(session_keys)} keys")
-print(f"✅ Results (*-result:*): {len(result_keys)} keys")
-print(f"⚠️ Old Format (q:*): {len(old_q_keys)} keys")
+print(f"Session Quran (*-q): {len(q_keys)} keys")
+print(f"Session Meta (*-s):  {len(s_keys)} keys")
+if old_quran_keys or old_result_keys:
+    print(f"[!] Old format keys found - consider cleanup")
 print()
-
-if len(quran_keys) == 0:
-    print("⚠️ ACTION REQUIRED:")
-    print("   Quran cache is empty! Run:")
-    print("   python reload_quran_cache.py")
-elif len(quran_keys) < 114:
-    print("⚠️ WARNING:")
-    print(f"   Only {len(quran_keys)}/114 surahs in cache")
-    print("   Expected 114 surahs. Consider reloading.")
-else:
-    print("✅ Quran cache is complete!")
+print("Note: Keys are created when user opens recite (LAZY LOADING)")

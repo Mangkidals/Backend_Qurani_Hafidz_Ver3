@@ -67,89 +67,68 @@ class RedisClient:
         except Exception as e:
             print(f"Redis delete error: {e}")
     
-    # ✅ Session-specific word storage: {session_id}-results:{surah}
-    def save_word_result(self, session_id: str, surah: int, ayah: int, word: int, status: str, similarity: float = 0.0, ttl: int = 86400):
-        """
-        Save word result to Redis using session-specific surah-based JSON storage.
-        Format: {session_id}-results:{surah} → {"1:1:0": {"status": "benar", "similarity": 0.6667, "timestamp": 123}}
-        """
-        if not self.client:
-            return False
-        
-        try:
-            key = f"{session_id}-results:{surah}"
-            location = f"{surah}:{ayah}:{word}"
-            
-            # Get current surah data or create new
-            current_data = self.client.get(key)
-            surah_data = json.loads(current_data) if current_data else {}
-            
-            # Update word result
-            surah_data[location] = {
-                "status": status,
-                "similarity": similarity,
-                "timestamp": int(time.time())
-            }
-            
-            # Save back to Redis
-            self.client.set(key, json.dumps(surah_data), ex=ttl)
-            return True
-        except Exception as e:
-            print(f"Redis save word error: {e}")
-            return False
+    # =====================================================
+    # Quran Cache Functions (quran-q:* keys)
+    # =====================================================
     
-    def get_surah_results(self, session_id: str, surah: int) -> Dict[str, Any]:
+    def get_quran_surah(self, surah: int) -> Dict[str, Any]:
         """
-        Get all word results for a surah in a specific session.
-        Returns: {"1:1:0": {"status": "benar", ...}, "1:1:1": {...}, ...}
+        Get Quran surah data from Redis cache.
+        Key format: quran-q:{surah}
+        Returns: {"1:1:1": {"text": "...", "surah": 1, "ayah": 1, "word": 1}, ...}
         """
         if not self.client:
             return {}
         
         try:
-            key = f"{session_id}-results:{surah}"
+            key = f"quran-q:{surah}"
             data = self.client.get(key)
             return json.loads(data) if data else {}
         except Exception as e:
-            print(f"Redis get surah error: {e}")
+            print(f"Redis get quran error: {e}")
             return {}
     
-    def save_surah_results_batch(self, session_id: str, surah: int, word_status_map: Dict[int, Dict[int, str]], ttl: int = 86400):
+    def get_quran_word(self, surah: int, ayah: int, word: int) -> Optional[str]:
         """
-        Save multiple word results for a surah in one operation.
-        word_status_map format: {ayah: {word: status}}
-        Example: {1: {0: "benar", 1: "benar", 2: "salah"}, 2: {0: "benar"}}
+        Get single word from Quran cache.
+        Returns: Arabic text or None
         """
+        surah_data = self.get_quran_surah(surah)
+        if not surah_data:
+            return None
+        
+        location = f"{surah}:{ayah}:{word}"
+        word_data = surah_data.get(location)
+        return word_data.get("text") if word_data else None
+    
+    def is_quran_cached(self) -> bool:
+        """Check if Quran data is loaded in Redis"""
         if not self.client:
             return False
-        
         try:
-            key = f"{session_id}-results:{surah}"
-            surah_data = {}
-            
-            for ayah, words in word_status_map.items():
-                for word, status in words.items():
-                    location = f"{surah}:{ayah}:{word}"
-                    surah_data[location] = {
-                        "status": status,
-                        "timestamp": int(time.time())
-                    }
-            
-            self.client.set(key, json.dumps(surah_data), ex=ttl)
-            print(f"✅ Saved {len(surah_data)} words for session {session_id}, surah {surah} to Redis")
-            return True
-        except Exception as e:
-            print(f"Redis batch save error: {e}")
+            return self.client.exists("quran-meta:loaded_at") > 0
+        except Exception:
             return False
     
-    def delete_surah_results(self, session_id: str, surah: int):
-        """Delete all word results for a surah in a specific session."""
+    def get_quran_stats(self) -> Dict[str, Any]:
+        """Get Quran cache statistics"""
         if not self.client:
-            return
+            return {"available": False}
+        
         try:
-            self.client.delete(f"{session_id}-results:{surah}")
+            total_words = self.client.get("quran-meta:total_words")
+            loaded_at = self.client.get("quran-meta:loaded_at")
+            version = self.client.get("quran-meta:version")
+            
+            return {
+                "available": True,
+                "total_words": int(total_words) if total_words else 0,
+                "loaded_at": loaded_at,
+                "version": version
+            }
         except Exception as e:
-            print(f"Redis delete surah error: {e}")
+            print(f"Redis stats error: {e}")
+            return {"available": False}
 
 # Global instance
 redis_client = RedisClient()

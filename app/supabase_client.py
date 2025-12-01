@@ -23,77 +23,187 @@ class SupabaseClient:
     async def save_session(
         self,
         session_id: str,
-        user_id: str,
+        user_name: str,
         surah_id: int,
         ayah: int,
         matched: float,
         errors: float,
         skipped: float,
         position: int = 0,
-        verse_status: dict = None,
-        tartib_status: dict = None,
-        tartib_stats: dict = None,
+        location: str = None,
+        mode: str = "surah",
+        page_number: int = None,
+        juz_number: int = None,
+        user_uuid: str = None,
+        word_status_map: dict = None,
+        status: str = "active",
     ) -> Optional[dict]:
         """
-        Save recitation session to Supabase live_sessions table
-        z
+        Save/update recitation session to Supabase live_sessions table using UPSERT
+        
         Args:
             session_id: Unique session identifier
-            user_id: User identifier (use 'anonymous' for now)
-            surah_id: Surah number
+            user_name: User display name from user_profiles.full_name
+            surah_id: Surah number (1-114)
             ayah: Current ayah number
             matched: Percentage of matched words
             errors: Percentage of errors
             skipped: Percentage of skipped words
-            position: Current position in recitation
-            verse_status: Dictionary mapping ayah numbers to permanent status
-            tartib_status: Dictionary mapping ayah numbers to tartib evaluation (correct/skipped/unread)
-            tartib_stats: Statistics for tartib evaluation (correct, skipped, total counts)
+            position: Current word position (0-indexed)
+            location: Position in format "surah:ayah:word" (e.g., "36:1:5")
+            mode: Recitation mode - "surah", "page", or "juz"
+            page_number: Page number (1-604) for page mode
+            juz_number: Juz number (1-30) for juz mode
+            user_uuid: User UUID from auth
+            word_status_map: Word-level status tracking
+            status: Session status - "active", "paused", "completed"
         
         Returns:
             Response data or None if failed
         """
         if not self.enabled:
-            print("Supabase not configured, skipping save")
+            print("[SUPABASE] Not configured, skipping save")
             return None
         
+        # Build location if not provided
+        if not location:
+            location = f"{surah_id}:{ayah}:{position + 1}"
+        
         try:
-            async with httpx.AsyncClient() as client:
-                # Save to live_sessions table
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                # Prepare payload
+                payload = {
+                    "session_id": session_id,
+                    "user_name": user_name,
+                    "surah_id": surah_id,
+                    "ayah": ayah,
+                    "position": position,
+                    "location": location,
+                    "mode": mode,
+                    "page_number": page_number,
+                    "juz_number": juz_number,
+                    "data": {
+                        "matched": matched,
+                        "errors": errors,
+                        "skipped": skipped,
+                        "word_status_map": word_status_map or {},
+                    },
+                    "status": status
+                }
+                
+                # Add user_uuid if provided
+                if user_uuid:
+                    payload["user_uuid"] = user_uuid
+                
+                # Use UPSERT (on conflict update)
+                headers = {**self.headers, "Prefer": "resolution=merge-duplicates"}
+                
                 response = await client.post(
                     f"{self.supabase_url}/rest/v1/live_sessions",
-                    headers=self.headers,
-                    json={
-                        "session_id": session_id,
-                        "user_id": user_id,
-                        "surah_id": surah_id,
-                        "ayah": ayah,
-                        "position": position,
-                        "mode": "surah",
-                        "data": {
-                            "matched": matched,
-                            "errors": errors,
-                            "skipped": skipped,
-                            "verse_status": verse_status or {},
-                            "tartib_status": tartib_status or {},
-                            "tartib_stats": tartib_stats or {}
-                        },
-                        "status": "completed"
-                    }
+                    headers=headers,
+                    json=payload
                 )
                 
                 if response.status_code in [200, 201]:
+                    print(f"[SUPABASE] Session {session_id} saved - location: {location}, mode: {mode}")
                     try:
                         return response.json()
                     except Exception:
-                        # Some Supabase configs return empty body on 201
                         return {"status": "ok", "code": response.status_code}
                 else:
-                    print(f"Failed to save session: {response.status_code} - {response.text}")
+                    print(f"[SUPABASE] Failed to save session: {response.status_code} - {response.text}")
                     return None
         
         except Exception as e:
-            print(f"Error saving to Supabase: {e}")
+            print(f"[SUPABASE] Error saving session: {e}")
+            return None
+    
+    async def update_session_location(
+        self,
+        session_id: str,
+        location: str,
+        ayah: int,
+        position: int,
+        status: str = "active"
+    ) -> Optional[dict]:
+        """
+        Update session location (lightweight update for real-time tracking)
+        """
+        if not self.enabled:
+            return None
+        
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.patch(
+                    f"{self.supabase_url}/rest/v1/live_sessions?session_id=eq.{session_id}",
+                    headers=self.headers,
+                    json={
+                        "location": location,
+                        "ayah": ayah,
+                        "position": position,
+                        "status": status,
+                        "updated_at": "now()"
+                    }
+                )
+                
+                if response.status_code in [200, 204]:
+                    return {"status": "ok"}
+                else:
+                    print(f"[SUPABASE] Failed to update location: {response.status_code}")
+                    return None
+        except Exception as e:
+            print(f"[SUPABASE] Error updating location: {e}")
+            return None
+    
+    async def get_user_sessions(
+        self,
+        user_uuid: str,
+        mode: str = None,
+        limit: int = 10
+    ) -> list:
+        """
+        Get user's recent sessions
+        """
+        if not self.enabled:
+            return []
+        
+        try:
+            async with httpx.AsyncClient() as client:
+                url = f"{self.supabase_url}/rest/v1/live_sessions?user_uuid=eq.{user_uuid}&order=updated_at.desc&limit={limit}"
+                if mode:
+                    url += f"&mode=eq.{mode}"
+                
+                response = await client.get(url, headers=self.headers)
+                
+                if response.status_code == 200:
+                    return response.json()
+                return []
+        except Exception as e:
+            print(f"[SUPABASE] Error fetching sessions: {e}")
+            return []
+    
+    async def get_user_profile(self, user_uuid: str) -> Optional[dict]:
+        """
+        Get user profile from user_profiles table
+        Returns: {id, email, full_name, avatar_url} or None
+        """
+        if not self.enabled or not user_uuid:
+            return None
+        
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.get(
+                    f"{self.supabase_url}/rest/v1/user_profiles?id=eq.{user_uuid}&select=id,email,full_name,avatar_url",
+                    headers=self.headers
+                )
+                
+                if response.status_code == 200:
+                    data = response.json()
+                    if data and len(data) > 0:
+                        return data[0]
+                return None
+        except Exception as e:
+            print(f"[SUPABASE] Error fetching user profile: {e}")
             return None
     
     async def save_transcript(
