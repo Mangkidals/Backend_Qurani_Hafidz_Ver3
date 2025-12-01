@@ -278,3 +278,28 @@ class SupabaseClient:
         except Exception as e:
             print(f"Error fetching from Supabase: {e}")
             return []
+    
+    async def get_session(self, session_id: str) -> dict:
+        """
+        Get single session by session_id from Supabase
+        """
+        if not self.enabled:
+            return None
+        
+        try:
+            async with httpx.AsyncClient() as client:
+                response = await client.get(
+                    f"{self.supabase_url}/rest/v1/sessions?session_id=eq.{session_id}&limit=1",
+                    headers=self.headers
+                )
+                
+                if response.status_code == 200:
+                    data = response.json()
+                    return data[0] if data else None
+                else:
+                    print(f"Failed to fetch session: {response.status_code}")
+                    return None
+        
+        except Exception as e:
+            print(f"Error fetching session from Supabase: {e}")
+            return None
