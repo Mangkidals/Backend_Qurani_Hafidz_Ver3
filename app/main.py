@@ -217,7 +217,7 @@ def update_session_stats(session_id: str, stats: dict):
     return True
 
 
-def update_session_location(session_id: str, surah: int, ayah: int, word: int):
+def update_session_location(session_id: str, surah: int, ayah: int, word: int, position: int = None):
     """
     Update current location in Redis Hash
     """
@@ -226,13 +226,16 @@ def update_session_location(session_id: str, surah: int, ayah: int, word: int):
     
     key = f"{session_id}-s"
     location = f"{surah}:{ayah}:{word}"
-    redis_client.client.hset(key, mapping={
+    mapping = {
         "surah": str(surah),
         "ayah": str(ayah),
         "word": str(word),
         "location": location,
         "updated_at": str(time.time())
-    })
+    }
+    if position is not None:
+        mapping["position"] = str(position)
+    redis_client.client.hset(key, mapping=mapping)
     return True
 
 # CORS middleware
@@ -607,12 +610,42 @@ async def finalize_session(websocket: WebSocket, session_id: str):
             
         session_data = manager.active_connections[session_id]
         
-        # Calculate accuracy metrics (simplified for demo)
+        # ✅ Calculate accuracy metrics DYNAMICALLY from word_status_map
+        word_status_map = session_data.get("word_status_map", {})
+        total_words = 0
+        matched_words = 0
+        error_words = 0
+        skipped_words = 0
+        
+        for ayah_key, words in word_status_map.items():
+            for word_idx, status in words.items():
+                total_words += 1
+                if status == "correct":
+                    matched_words += 1
+                elif status == "incorrect":
+                    error_words += 1
+                elif status == "skipped":
+                    skipped_words += 1
+        
+        # Calculate percentages
+        if total_words > 0:
+            matched_pct = (matched_words / total_words) * 100
+            errors_pct = (error_words / total_words) * 100
+            skipped_pct = (skipped_words / total_words) * 100
+        else:
+            matched_pct = 0.0
+            errors_pct = 0.0
+            skipped_pct = 0.0
+        
         summary = {
             "type": "summary",
-            "matched": 85.5,
-            "errors": 10.2,
-            "skipped": 4.3
+            "matched": round(matched_pct, 1),
+            "errors": round(errors_pct, 1),
+            "skipped": round(skipped_pct, 1),
+            "total_words": total_words,
+            "matched_words": matched_words,
+            "error_words": error_words,
+            "skipped_words": skipped_words
         }
         
         # Save to Supabase
@@ -620,11 +653,18 @@ async def finalize_session(websocket: WebSocket, session_id: str):
             session_id=session_id,
             user_name=session_data.get("user_name"),
             surah_id=session_data["surah"],
-            ayah=session_data["ayah"],
+            ayah=session_data.get("current_ayah", session_data.get("ayah", 1)),
             matched=summary["matched"],
             errors=summary["errors"],
             skipped=summary["skipped"],
-            position=0
+            position=session_data.get("current_word", 1) - 1,
+            location=session_data.get("location"),
+            mode=session_data.get("mode", "surah"),
+            page_number=session_data.get("page_number"),
+            juz_number=session_data.get("juz_number"),
+            user_uuid=session_data.get("user_uuid"),
+            word_status_map=word_status_map,
+            status="completed"
         )
         
         # Send summary to client
@@ -906,6 +946,42 @@ async def websocket_recite(websocket: WebSocket):
                 session["current_word"] = word_idx + 1
                 session["current_ayah"] = word_ayah
                 
+                # ✅ Update location in Redis
+                update_session_location(
+                    session["session_id"],
+                    session["surah"],
+                    word_ayah,
+                    word_idx + 1,
+                    position=word_idx  # position is 0-indexed
+                )
+                
+                # ✅ Save to Supabase every 5 words (persist position in case of disconnect)
+                total_words_processed = session.get("total_words_processed", 0) + 1
+                session["total_words_processed"] = total_words_processed
+                if total_words_processed % 5 == 0:
+                    try:
+                        current_location = f"{session['surah']}:{word_ayah}:{word_idx + 1}"
+                        await supabase_client.save_session(
+                            session_id=session["session_id"],
+                            user_name=session.get("user_name", "anonymous"),
+                            surah_id=session["surah"],
+                            ayah=word_ayah,
+                            matched=0.0,
+                            errors=0.0,
+                            skipped=0.0,
+                            position=word_idx,
+                            location=current_location,
+                            mode=session.get("mode", "surah"),
+                            page_number=session.get("page_number"),
+                            juz_number=session.get("juz_number"),
+                            user_uuid=session.get("user_uuid"),
+                            word_status_map=session.get("word_status_map", {}),
+                            status="active"
+                        )
+                        print(f"💾 Auto-save to Supabase: word {total_words_processed}, location {current_location}")
+                    except Exception as e:
+                        print(f"⚠️ Auto-save failed: {e}")
+                
                 await websocket.send_json({
                     "type": "word_feedback",
                     "surah": session["surah"],  # ✅ PENTING: Kirim surah untuk key composite
@@ -923,14 +999,43 @@ async def websocket_recite(websocket: WebSocket):
             # Jika ayah selesai, load ayah berikutnya
             if word_results and word_results[-1]["is_complete"]:
                 next_ayah = word_proc.current_ayah + 1
+                completed_ayah = word_proc.current_ayah
                 await word_proc.load_ayah_words(session["surah"], next_ayah)
                 print(f"📖 Loaded next ayah: {next_ayah}")
+                
+                # ✅ UPDATE: Save progress to Supabase on every ayah completion
+                try:
+                    current_location = f"{session['surah']}:{next_ayah}:1"
+                    session["location"] = current_location
+                    session["current_ayah"] = next_ayah
+                    session["current_word"] = 1
+                    
+                    await supabase_client.save_session(
+                        session_id=session["session_id"],
+                        user_name=session.get("user_name", "anonymous"),
+                        surah_id=session["surah"],
+                        ayah=next_ayah,
+                        matched=session.get("stats", {}).get("accuracy", 0.0),
+                        errors=0.0,
+                        skipped=0.0,
+                        position=0,
+                        location=current_location,
+                        mode=session.get("mode", "surah"),
+                        page_number=session.get("page_number"),
+                        juz_number=session.get("juz_number"),
+                        user_uuid=session.get("user_uuid"),
+                        word_status_map=session.get("word_status_map", {}),
+                        status="active"
+                    )
+                    print(f"💾 Saved progress to Supabase: ayah {next_ayah}, location {current_location}")
+                except Exception as e:
+                    print(f"⚠️ Failed to save progress to Supabase: {e}")
                 
                 # Kirim notifikasi ayah complete ke frontend
                 await websocket.send_json({
                     "type": "ayah_complete",
                     "surah": session["surah"],  # ✅ Kirim surah
-                    "ayah": word_proc.current_ayah - 1,
+                    "ayah": completed_ayah,
                     "next_ayah": next_ayah
                 })
         else:
@@ -963,8 +1068,9 @@ async def websocket_recite(websocket: WebSocket):
             # Option 2: Auto-adjust expected ayah jika confidence tinggi
             # Akan dihandle setelah deteksi best_ayah
         
-        # Define search window
-        search_start = max(1, expected - window_size)
+        # Define search window (Tarteel-style: current + next only, minimal backward)
+        # window_size=1 means: expected and expected+1 (2 ayahs forward-focused)
+        search_start = max(1, expected - max(0, window_size - 1))  # Minimal backward (0 if window=1)
         search_end = min(len(session["verses"]), expected + window_size)
         
         print(f"🔍 Searching for ayah in window [{search_start} - {search_end}], expected: {expected}")
@@ -1416,7 +1522,7 @@ async def websocket_recite(websocket: WebSocket):
                 session["silence_since"] = None
                 
                 # 🎯 CONFIG: Allow client to configure search parameters (DYNAMIC - tidak hardcoded)
-                session["window_size"] = int(message.get("window_size", 2))  # Default: 2 ayahs
+                session["window_size"] = int(message.get("window_size", 1))  # Default: 1 ayah (like Tarteel)
                 session["min_confidence"] = float(message.get("min_confidence", 0.30))  # Default: 30%
                 session["confirmation_threshold"] = int(message.get("confirmation_threshold", 2))  # Default: 2 detections
                 session["tie_margin"] = float(message.get("tie_margin", 0.05))  # 5% prefer expected ayah
@@ -1617,10 +1723,46 @@ async def websocket_recite(websocket: WebSocket):
                 # Pause recitation - stop processing audio but keep session
                 session["status"] = "paused"
                 session["paused_at"] = time.time()
-                print(f"⏸️ Session paused at ayah {session.get('current_ayah', 1)}")
+                current_ayah = session.get("current_ayah", 1)
+                current_word = session.get("current_word", 1)
+                current_location = f"{session.get('surah', 1)}:{current_ayah}:{current_word}"
+                session["location"] = current_location
+                
+                print(f"⏸️ Session paused at {current_location}")
+                
+                # ✅ SAVE TO SUPABASE on pause (persist progress!)
+                try:
+                    wsm = session.get("word_status_map", {})
+                    total_w = sum(len(words) for words in wsm.values()) if wsm else 0
+                    matched_w = sum(1 for words in wsm.values() for s in words.values() if s == "correct") if wsm else 0
+                    matched_pct = (matched_w / total_w * 100) if total_w > 0 else 0.0
+                    
+                    await supabase_client.save_session(
+                        session_id=session["session_id"],
+                        user_name=session.get("user_name", "anonymous"),
+                        surah_id=session.get("surah", 1),
+                        ayah=current_ayah,
+                        matched=round(matched_pct, 1),
+                        errors=0.0,
+                        skipped=0.0,
+                        position=current_word - 1,
+                        location=current_location,
+                        mode=session.get("mode", "surah"),
+                        page_number=session.get("page_number"),
+                        juz_number=session.get("juz_number"),
+                        user_uuid=session.get("user_uuid"),
+                        word_status_map=wsm,
+                        status="paused"
+                    )
+                    print(f"💾 Session saved to Supabase on PAUSE: {current_location}")
+                except Exception as e:
+                    print(f"⚠️ Failed to save session on pause: {e}")
+                
                 await websocket.send_json({
                     "type": "paused",
-                    "ayah": session.get("current_ayah", 1),
+                    "ayah": current_ayah,
+                    "word": current_word,
+                    "location": current_location,
                     "expected_ayah": session.get("expected_ayah", 1),
                     "message": "Recitation paused"
                 })
@@ -1730,7 +1872,9 @@ async def websocket_recite(websocket: WebSocket):
     except WebSocketDisconnect:
         print("/ws/recite disconnected")
     except Exception as e:
+        import traceback
         print(f"/ws/recite error: {e}")
+        print(f"Traceback: {traceback.format_exc()}")
         try:
             await websocket.send_json({"type": "error", "message": str(e)})
         except Exception:

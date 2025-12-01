@@ -95,11 +95,12 @@ class SupabaseClient:
                 if user_uuid:
                     payload["user_uuid"] = user_uuid
                 
-                # Use UPSERT (on conflict update)
+                # Try UPSERT first (POST with on_conflict)
+                upsert_url = f"{self.supabase_url}/rest/v1/live_sessions?on_conflict=session_id"
                 headers = {**self.headers, "Prefer": "resolution=merge-duplicates"}
                 
                 response = await client.post(
-                    f"{self.supabase_url}/rest/v1/live_sessions",
+                    upsert_url,
                     headers=headers,
                     json=payload
                 )
@@ -110,6 +111,21 @@ class SupabaseClient:
                         return response.json()
                     except Exception:
                         return {"status": "ok", "code": response.status_code}
+                elif response.status_code == 409:
+                    # Conflict - try PATCH instead
+                    print(f"[SUPABASE] Conflict detected, using PATCH for session {session_id}")
+                    patch_url = f"{self.supabase_url}/rest/v1/live_sessions?session_id=eq.{session_id}"
+                    patch_response = await client.patch(
+                        patch_url,
+                        headers=self.headers,
+                        json=payload
+                    )
+                    if patch_response.status_code in [200, 204]:
+                        print(f"[SUPABASE] Session {session_id} updated via PATCH - location: {location}")
+                        return {"status": "ok", "code": patch_response.status_code}
+                    else:
+                        print(f"[SUPABASE] PATCH failed: {patch_response.status_code} - {patch_response.text}")
+                        return None
                 else:
                     print(f"[SUPABASE] Failed to save session: {response.status_code} - {response.text}")
                     return None
