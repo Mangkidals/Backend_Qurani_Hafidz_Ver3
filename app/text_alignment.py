@@ -323,10 +323,11 @@ class TextAligner:
         similarity = self.calculate_similarity(trans_norm, exp_norm)
         
         # Determine status based on threshold
-        if similarity >= 0.85:
+        # UPDATED: Lowered thresholds for better tolerance
+        if similarity >= 0.65:
             status = "correct"
-        elif similarity >= 0.60:
-            status = "close"  # Hampir benar, bisa retry
+        elif similarity >= 0.35:
+            status = "close"  # Hampir benar, tetap advance
         else:
             status = "incorrect"
         

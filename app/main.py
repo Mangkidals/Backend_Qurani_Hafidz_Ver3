@@ -1436,7 +1436,10 @@ async def websocket_recite(websocket: WebSocket):
             if matched_pct >= 60.0:
                 session["verse_status"][best_ayah] = "matched"
 
-        session["current_ayah"] = best_ayah
+        # NOTE: This is for AYAH DETECTION (similarity-based), NOT word-by-word progress
+        # For actual position, use word_proc.current_ayah instead
+        session["detected_ayah"] = best_ayah  # Renamed to avoid confusion
+        session["current_ayah"] = best_ayah  # Keep for backward compat, but prefer word_proc
         session["last_alignment"] = best_words
         session["alignment_history"] = (session.get("alignment_history", []) + [{"ayah": best_ayah, "score": best_score}])[-5:]
         if best_ayah == expected:
@@ -1933,10 +1936,24 @@ async def websocket_recite(websocket: WebSocket):
                 # Pause recitation - stop processing audio but keep session
                 session["status"] = "paused"
                 session["paused_at"] = time.time()
-                current_ayah = session.get("current_ayah", 1)
-                current_word = session.get("current_word", 1)
+                
+                # FIX: Use word_proc position (actual progress) instead of session (ayah detection)
+                word_proc = word_processor_instances.get(session.get("session_id"))
+                if word_proc:
+                    # Use word processor's ACTUAL position
+                    current_ayah = word_proc.current_ayah
+                    current_word = word_proc.current_word_index + 1  # 1-indexed for storage
+                    print(f"📍 Using word_proc position: ayah={current_ayah}, word={current_word}")
+                else:
+                    # Fallback to session (might be inaccurate due to ayah detection)
+                    current_ayah = session.get("current_ayah", 1)
+                    current_word = session.get("current_word", 1)
+                    print(f"⚠️ word_proc not found, using session position")
+                
                 current_location = f"{session.get('surah', 1)}:{current_ayah}:{current_word}"
                 session["location"] = current_location
+                session["current_ayah"] = current_ayah  # Sync session with word_proc
+                session["current_word"] = current_word
                 
                 print(f"⏸️ Session paused at {current_location}")
                 
@@ -1968,8 +1985,11 @@ async def websocket_recite(websocket: WebSocket):
                 
                 await websocket.send_json({
                     "type": "paused",
+                    "session_id": session.get("session_id"),  # FIX: Add session_id
+                    "surah": session.get("surah", 1),  # FIX: Add missing surah field
                     "ayah": current_ayah,
                     "word": current_word,
+                    "position": current_word - 1,  # FIX: Add position (0-indexed) for frontend
                     "location": current_location,
                     "expected_ayah": session.get("expected_ayah", 1),
                     "message": "Recitation paused"
@@ -1986,8 +2006,11 @@ async def websocket_recite(websocket: WebSocket):
                 
                 await websocket.send_json({
                     "type": "resumed",
+                    "session_id": session.get("session_id"),  # FIX: Add session_id
+                    "surah": session.get("surah", 1),  # FIX: Add missing surah field
                     "ayah": session.get("current_ayah", 1),
                     "word": session.get("current_word", 1),
+                    "position": session.get("current_word", 1) - 1,  # FIX: Add position (0-indexed)
                     "location": session.get("location", "1:1:1"),
                     "expected_ayah": session.get("expected_ayah", 1),
                     "word_status_map": wsm,  # NEW: From -r data
