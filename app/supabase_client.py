@@ -37,6 +37,8 @@ class SupabaseClient:
         user_uuid: str = None,
         word_status_map: dict = None,
         status: str = "active",
+        recite_time_seconds: float = None,  # ⏱️ NEW: Tarteel-style time tracking
+        time_stats: dict = None,  # ⏱️ NEW: Detailed time statistics
     ) -> Optional[dict]:
         """
         Save/update recitation session to Supabase live_sessions table using UPSERT
@@ -87,6 +89,9 @@ class SupabaseClient:
                         "errors": errors,
                         "skipped": skipped,
                         "word_status_map": word_status_map or {},
+                        # ⏱️ NEW: Tarteel-style time tracking
+                        "recite_time_seconds": recite_time_seconds,
+                        "time_stats": time_stats or {},
                     },
                     "status": status
                 }

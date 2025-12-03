@@ -17,6 +17,76 @@ from .word_processor import WordProcessor
 from .redis_client import redis_client
 from .core.quran_preloader_fixed import QuranPreloaderFixed
 
+
+# ============================================================================
+# TARTEEL-STYLE TIME TRACKER
+# Track actual recitation time based on Voice Activity Detection (VAD)
+# Only counts time when user is actively speaking, not idle time
+# ============================================================================
+class TarteelStyleTimeTracker:
+    """
+    Track recitation time ONLY when voice is detected.
+    Similar to how Tarteel tracks time - accurate to actual speaking time.
+    """
+    
+    def __init__(self, session_id: str):
+        self.session_id = session_id
+        self.recite_time_seconds = 0.0
+        self.silence_time_seconds = 0.0
+        self.last_chunk_time = None
+        self.started_at = time.time()
+        
+        # Stats
+        self.voice_chunks = 0
+        self.silence_chunks = 0
+        self.total_chunks = 0
+    
+    def on_audio_chunk(self, has_voice: bool, chunk_duration: float = 1.0):
+        """
+        Called for each audio chunk processed.
+        
+        Args:
+            has_voice: Result from VAD (Voice Activity Detection)
+            chunk_duration: Duration of chunk in seconds
+        """
+        self.total_chunks += 1
+        
+        if has_voice:
+            self.recite_time_seconds += chunk_duration
+            self.voice_chunks += 1
+        else:
+            self.silence_time_seconds += chunk_duration
+            self.silence_chunks += 1
+        
+        self.last_chunk_time = time.time()
+    
+    def get_recite_time(self) -> float:
+        """Return recitation time in seconds (Tarteel style)"""
+        return self.recite_time_seconds
+    
+    def get_stats(self) -> dict:
+        """Return detailed statistics"""
+        total_audio_time = self.recite_time_seconds + self.silence_time_seconds
+        wall_time = time.time() - self.started_at
+        
+        return {
+            "recite_time_seconds": round(self.recite_time_seconds, 2),
+            "recite_time_minutes": round(self.recite_time_seconds / 60, 2),
+            "silence_time_seconds": round(self.silence_time_seconds, 2),
+            "total_audio_time": round(total_audio_time, 2),
+            "wall_time_seconds": round(wall_time, 2),
+            "voice_percentage": round(
+                (self.recite_time_seconds / max(total_audio_time, 1)) * 100, 1
+            ),
+            "voice_chunks": self.voice_chunks,
+            "silence_chunks": self.silence_chunks,
+            "total_chunks": self.total_chunks
+        }
+
+
+# Dictionary to store time trackers per session
+tarteel_time_trackers: Dict[str, TarteelStyleTimeTracker] = {}
+
 # Audio Quality & Tajweed Modules
 try:
     from .audio.quality_analyzer import AudioQualityAnalyzer
@@ -991,6 +1061,11 @@ async def websocket_recite(websocket: WebSocket):
             session["buffer_duration"] = len(session["audio_buffer"]) / sample_rate
 
         has_speech = vad_service.detect_speech(audio_chunk, sample_rate)
+        
+        # ⏱️ TARTEEL-STYLE TIME TRACKING: Track actual recite time based on VAD
+        chunk_duration_secs = len(audio_chunk) / sample_rate
+        if session.get("session_id") in tarteel_time_trackers:
+            tarteel_time_trackers[session["session_id"]].on_audio_chunk(has_speech, chunk_duration_secs)
 
         if not has_speech:
             if session.get("silence_since") is None:
@@ -1751,6 +1826,10 @@ async def websocket_recite(websocket: WebSocket):
                 session["enable_makharij_analysis"] = bool(message.get("enable_makharij_analysis", True))
                 session["audio_quality_alerts"] = bool(message.get("audio_quality_alerts", True))
                 
+                # ⏱️ TARTEEL-STYLE TIME TRACKING: Initialize time tracker
+                tarteel_time_trackers[session["session_id"]] = TarteelStyleTimeTracker(session["session_id"])
+                print(f"⏱️ Time tracker initialized for session {session['session_id']}")
+                
                 print(f"🎆 New tartib session for Surah {session['surah']}")
                 print(f"  🔍 Window: ±{session['window_size']} ayahs")
                 print(f"  🎯 Min confidence: {session['min_confidence']*100}%")
@@ -1904,6 +1983,17 @@ async def websocket_recite(websocket: WebSocket):
                     wsm = recitation_to_word_status_map(session["session_id"])
                     stats = calculate_stats_from_recitation(session["session_id"])
                     
+                    # ⏱️ GET TIME TRACKING STATS
+                    time_stats = {}
+                    recite_time_seconds = 0
+                    if session.get("session_id") in tarteel_time_trackers:
+                        tracker = tarteel_time_trackers[session["session_id"]]
+                        recite_time_seconds = tracker.get_recite_time()
+                        time_stats = tracker.get_stats()
+                        print(f"⏱️ Session time: {time_stats['recite_time_minutes']:.2f} min recite, {time_stats['voice_percentage']:.1f}% voice")
+                        # Cleanup tracker
+                        del tarteel_time_trackers[session["session_id"]]
+                    
                     await supabase_client.save_session(
                         session_id=session.get("session_id", f"{int(time.time())}"),
                         user_name=session.get("user_name", "anonymous"),
@@ -1919,7 +2009,9 @@ async def websocket_recite(websocket: WebSocket):
                         juz_number=session.get("juz_number"),
                         user_uuid=session.get("user_uuid"),
                         word_status_map=wsm,  # NEW: From -r data
-                        status="completed"
+                        status="completed",
+                        recite_time_seconds=recite_time_seconds,  # ⏱️ NEW: Tarteel-style time
+                        time_stats=time_stats  # ⏱️ NEW: Detailed time stats
                     )
                     print(f"[SUPABASE] Session completed - location: {final_location}")
                 except Exception as e:
@@ -1962,6 +2054,15 @@ async def websocket_recite(websocket: WebSocket):
                     wsm = recitation_to_word_status_map(session["session_id"])
                     stats = calculate_stats_from_recitation(session["session_id"])
                     
+                    # ⏱️ GET TIME TRACKING STATS (don't delete tracker on pause, just get stats)
+                    time_stats = {}
+                    recite_time_seconds = 0
+                    if session.get("session_id") in tarteel_time_trackers:
+                        tracker = tarteel_time_trackers[session["session_id"]]
+                        recite_time_seconds = tracker.get_recite_time()
+                        time_stats = tracker.get_stats()
+                        print(f"⏱️ Pause time: {time_stats['recite_time_minutes']:.2f} min recite, {time_stats['voice_percentage']:.1f}% voice")
+                    
                     await supabase_client.save_session(
                         session_id=session["session_id"],
                         user_name=session.get("user_name", "anonymous"),
@@ -1977,7 +2078,9 @@ async def websocket_recite(websocket: WebSocket):
                         juz_number=session.get("juz_number"),
                         user_uuid=session.get("user_uuid"),
                         word_status_map=wsm,  # NEW: From -r data
-                        status="paused"
+                        status="paused",
+                        recite_time_seconds=recite_time_seconds,  # ⏱️ NEW: Tarteel-style time
+                        time_stats=time_stats  # ⏱️ NEW: Detailed time stats
                     )
                     print(f"💾 Session saved to Supabase on PAUSE: {current_location}")
                 except Exception as e:
