@@ -2,7 +2,7 @@
 Quran Words Preloader - FIXED VERSION with pagination and better error handling
 
 Redis Structure:
-- quran-q:{surah} = {"1:1:1": {"text": "...", "surah": 1, "ayah": 1, "word": 1}, ...}
+- q-{surah} = {"1:1:1": {"text": "...", "surah": 1, "ayah": 1, "word": 1}, ...}
 - quran-meta:total_words = "77430"
 - quran-meta:loaded_at = "2025-01-01T00:00:00"
 - quran-meta:version = "2.0-fixed"
@@ -102,7 +102,7 @@ class QuranPreloaderFixed:
         
         # Check cache first
         if not force_reload:
-            key = f"quran-q:{surah_num}"
+            key = f"q-{surah_num}"
             if self.redis.is_available() and self.redis.client.exists(key):
                 print(f"  [CACHE HIT] Already in Redis")
                 data = self.redis.client.get(key)
@@ -239,7 +239,7 @@ class QuranPreloaderFixed:
                     continue
                 
                 # Save to Redis
-                key = f"quran-q:{surah_num}"
+                key = f"q-{surah_num}"
                 value = json.dumps(surah_data, ensure_ascii=False)
                 self.redis.client.set(key, value)
                 
@@ -289,7 +289,7 @@ class QuranPreloaderFixed:
         if not self.redis.is_available():
             return False
         
-        key = f"quran-q:{surah_num}"
+        key = f"q-{surah_num}"
         
         # Check cache
         if self.redis.client.exists(key):
@@ -322,7 +322,7 @@ class QuranPreloaderFixed:
         await self.ensure_surah_loaded(surah)
         
         try:
-            key = f"quran-q:{surah}"
+            key = f"q-{surah}"
             value = self.redis.client.get(key)
             
             if not value:
@@ -351,7 +351,7 @@ class QuranPreloaderFixed:
         await self.ensure_surah_loaded(surah)
         
         try:
-            key = f"quran-q:{surah}"
+            key = f"q-{surah}"
             value = self.redis.client.get(key)
             
             if not value:
@@ -377,8 +377,8 @@ class QuranPreloaderFixed:
         
         print("Clearing Quran cache...")
         
-        # Delete all quran-q:* keys
-        pattern = "quran-q:*"
+        # Delete all q-* keys
+        pattern = "q-*"
         keys = self.redis.client.keys(pattern)
         
         if keys:

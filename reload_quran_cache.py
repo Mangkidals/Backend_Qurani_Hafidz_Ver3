@@ -2,7 +2,7 @@
 Script to force reload Quran cache from Supabase to Redis
 
 Redis Key Structure:
-- quran-q:{surah}  : JSON dengan semua kata dalam surah
+- q-{surah}        : JSON dengan semua kata dalam surah
 - quran-meta:*     : Metadata (loaded_at, total_words, version)
 """
 import asyncio

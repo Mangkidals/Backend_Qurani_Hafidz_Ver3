@@ -39,6 +39,9 @@ class SupabaseClient:
         status: str = "active",
         recite_time_seconds: float = None,  # ⏱️ NEW: Tarteel-style time tracking
         time_stats: dict = None,  # ⏱️ NEW: Detailed time statistics
+        start_page: int = None,  # 📄 NEW: Page tracking - start page
+        end_page: int = None,  # 📄 NEW: Page tracking - end page
+        pages_read: int = None,  # 📄 NEW: Page tracking - pages read count
     ) -> Optional[dict]:
         """
         Save/update recitation session to Supabase live_sessions table using UPSERT
@@ -84,6 +87,9 @@ class SupabaseClient:
                     "mode": mode,
                     "page_number": page_number,
                     "juz_number": juz_number,
+                    "start_page": start_page,  # 📄 NEW: Page tracking
+                    "end_page": end_page,  # 📄 NEW: Page tracking
+                    "pages_read": pages_read or 0,  # 📄 NEW: Page tracking
                     "data": {
                         "matched": matched,
                         "errors": errors,

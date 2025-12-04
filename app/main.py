@@ -16,6 +16,8 @@ from .supabase_client import SupabaseClient
 from .word_processor import WordProcessor
 from .redis_client import redis_client
 from .core.quran_preloader_fixed import QuranPreloaderFixed
+from .page_tracker import page_tracker, SessionPageTracker
+from .duration_tracker import get_or_create_tracker, remove_tracker, DurationLimitStatus
 
 
 # ============================================================================
@@ -131,6 +133,10 @@ async def startup_event():
         print("     Key format: {session_id}-s (Session metadata)")
     else:
         print("[WARN] Redis not available")
+    
+    # Load page tracker cache
+    await page_tracker.load_cache()
+    print("[OK] PageTracker cache loaded")
     
     print("=" * 60)
 
@@ -1179,6 +1185,10 @@ async def websocket_recite(websocket: WebSocket):
                 session["current_word"] = word_idx + 1
                 session["current_ayah"] = word_ayah
                 
+                # 📄 PAGE TRACKING: Update page when ayah changes
+                if session.get("page_tracker"):
+                    session["page_tracker"].on_location_change(session["surah"], word_ayah)
+                
                 # ✅ Update location in Redis
                 update_session_location(
                     session["session_id"],
@@ -1669,6 +1679,51 @@ async def websocket_recite(websocket: WebSocket):
                 
                 session["user_id"] = session["user_name"]  # Use name as user_id for display
                 
+                # =====================================================
+                # 🚦 RATE LIMIT CHECK
+                # =====================================================
+                is_resume = bool(message.get("session_id"))
+                rate_limit_info = None
+                
+                if session["user_uuid"] and not is_resume:
+                    # Check rate limit for new sessions only
+                    rate_check = redis_client.check_rate_limit(session["user_uuid"], "sessions")
+                    rate_limit_info = rate_check
+                    
+                    if not rate_check.get("allowed", True):
+                        # Rate limit exceeded - send error and don't start session
+                        reset_hours = rate_check.get("reset_in_seconds", 0) // 3600
+                        reset_mins = (rate_check.get("reset_in_seconds", 0) % 3600) // 60
+                        
+                        await websocket.send_json({
+                            "type": "error",
+                            "code": "RATE_LIMIT_EXCEEDED",
+                            "message": f"Batas harian tercapai ({rate_check.get('limit', 3)} sesi/hari)",
+                            "rate_limit": {
+                                "current": rate_check.get("current", 0),
+                                "limit": rate_check.get("limit", 3),
+                                "remaining": 0,
+                                "reset_in_seconds": rate_check.get("reset_in_seconds", 0),
+                                "reset_in_hours": reset_hours,
+                                "reset_in_minutes": reset_mins,
+                                "plan": rate_check.get("plan", "free")
+                            }
+                        })
+                        print(f"[RATE_LIMIT] User {session['user_uuid']} exceeded daily limit ({rate_check.get('current')}/{rate_check.get('limit')})")
+                        continue  # Skip this message, wait for next
+                    
+                    # Increment session counter for new session
+                    redis_client.increment_rate_limit(session["user_uuid"], "sessions")
+                    print(f"[RATE_LIMIT] User {session['user_uuid']}: {rate_check.get('current', 0)+1}/{rate_check.get('limit')} sessions today")
+                elif is_resume:
+                    # For resume, just get the current status without incrementing
+                    if session["user_uuid"]:
+                        rate_limit_info = redis_client.check_rate_limit(session["user_uuid"], "sessions")
+                        print(f"[RATE_LIMIT] Resume session - {rate_limit_info.get('current', 0)}/{rate_limit_info.get('limit')} sessions today")
+                
+                # Store rate limit info in session for later use
+                session["rate_limit"] = rate_limit_info
+                
                 # 📖 LAZY LOAD: Load Quran data untuk surah ini saja ke Redis
                 # Key: {session_id}-q
                 quran_data = await load_quran_for_session(session["session_id"], session["surah"])
@@ -1832,6 +1887,17 @@ async def websocket_recite(websocket: WebSocket):
                 tarteel_time_trackers[session["session_id"]] = TarteelStyleTimeTracker(session["session_id"])
                 print(f"⏱️ Time tracker initialized for session {session['session_id']}")
                 
+                # 📄 PAGE TRACKING: Initialize page tracker for session
+                session["page_tracker"] = SessionPageTracker(session["session_id"], page_tracker)
+                # Set initial page from starting location
+                session["page_tracker"].on_location_change(session["surah"], session["current_ayah"])
+                print(f"📄 Page tracker initialized - Start page: {session['page_tracker'].start_page}")
+                
+                # ⏳ DURATION LIMIT: Initialize duration tracker based on user plan
+                user_plan = session.get("rate_limit", {}).get("plan", "free")
+                session["duration_tracker"] = get_or_create_tracker(session["session_id"], user_plan)
+                print(f"⏳ Duration tracker initialized - Plan: {user_plan}, Limit: {session['duration_tracker'].max_duration_seconds // 60} min")
+                
                 print(f"🎆 New tartib session for Surah {session['surah']}")
                 print(f"  🔍 Window: ±{session['window_size']} ayahs")
                 print(f"  🎯 Min confidence: {session['min_confidence']*100}%")
@@ -1866,6 +1932,38 @@ async def websocket_recite(websocket: WebSocket):
                 if wsm:
                     print(f"[DEBUG] Sample wsm: {dict(list(wsm.items())[:2])}")
                 
+                # Build rate limit response
+                rate_limit_response = None
+                if session.get("rate_limit"):
+                    rl = session["rate_limit"]
+                    rate_limit_response = {
+                        "current": rl.get("current", 0),
+                        "limit": rl.get("limit", 999999),
+                        "remaining": rl.get("remaining", 999999),
+                        "reset_in_seconds": rl.get("reset_in_seconds", 0),
+                        "plan": rl.get("plan", "free")
+                    }
+                
+                # Build duration limit response
+                duration_response = None
+                if session.get("duration_tracker"):
+                    dt = session["duration_tracker"]
+                    duration_response = {
+                        "max_seconds": dt.max_duration_seconds,
+                        "max_minutes": dt.max_duration_seconds // 60,
+                        "is_unlimited": dt.user_plan == "premium",
+                        "plan": dt.user_plan
+                    }
+                
+                # Build page tracking response
+                page_response = None
+                if session.get("page_tracker"):
+                    pt = session["page_tracker"]
+                    page_response = {
+                        "start_page": pt.start_page,
+                        "current_page": pt.current_page
+                    }
+                
                 await websocket.send_json({
                     "type": "started",
                     "session_id": session["session_id"],
@@ -1878,6 +1976,9 @@ async def websocket_recite(websocket: WebSocket):
                     "juz_number": session["juz_number"],
                     "word_status_map": wsm,  # ✅ From -r data
                     "stats": stats,  # ✅ Calculate from -r
+                    "rate_limit": rate_limit_response,  # ✅ Rate limit info
+                    "duration_limit": duration_response,  # ✅ Duration limit info
+                    "page_tracking": page_response,  # ✅ Page tracking info
                     "message": "Recording started. Send audio chunks as base64 via type=audio",
                     "expected_ayah": session["current_ayah"],
                     "features": {
@@ -1921,6 +2022,34 @@ async def websocket_recite(websocket: WebSocket):
                 if len(session["audio_buffer"]) > max_buffer_samples:
                     session["audio_buffer"] = session["audio_buffer"][-max_buffer_samples:]
                 session["buffer_duration"] = len(session["audio_buffer"]) / sample_rate
+                
+                # ⏳ DURATION LIMIT CHECK: Check if session duration limit reached
+                if session.get("duration_tracker"):
+                    dt = session["duration_tracker"]
+                    duration_status = dt.check_status()
+                    
+                    # Send warning when 3 minutes remaining (only once)
+                    if dt.should_send_warning():
+                        await websocket.send_json({
+                            "type": "duration_warning",
+                            "remaining_seconds": duration_status["remaining_seconds"],
+                            "remaining_formatted": duration_status["remaining_formatted"],
+                            "message": f"Sisa waktu {duration_status['remaining_formatted']}"
+                        })
+                        print(f"⚠️ Duration warning sent - {duration_status['remaining_formatted']} remaining")
+                    
+                    # Auto-pause when limit exceeded (free users only)
+                    if dt.is_limit_exceeded() and not dt.user_plan == "premium":
+                        await websocket.send_json({
+                            "type": "duration_limit",
+                            "message": "Batas waktu 15 menit tercapai",
+                            "elapsed_seconds": duration_status["elapsed_seconds"],
+                            "elapsed_formatted": duration_status["elapsed_formatted"]
+                        })
+                        print(f"🛑 Duration limit reached - Auto-pausing session")
+                        # Trigger auto-pause (same as pause command)
+                        session["auto_paused"] = True
+                        continue  # Skip processing, wait for upgrade or end
                 
                 # 🚀 CONTINUOUS REAL-TIME PROCESSING: Process setiap audio chunk masuk
                 # Tidak menunggu stop recording, langsung process dan kirim feedback
@@ -1996,6 +2125,23 @@ async def websocket_recite(websocket: WebSocket):
                         # Cleanup tracker
                         del tarteel_time_trackers[session["session_id"]]
                     
+                    # 📄 GET PAGE TRACKING STATS
+                    page_stats = {}
+                    start_page = None
+                    end_page = None
+                    pages_read = 0
+                    if session.get("page_tracker"):
+                        pt = session["page_tracker"]
+                        page_stats = pt.get_stats()
+                        start_page = page_stats.get("start_page")
+                        end_page = page_stats.get("end_page")
+                        pages_read = page_stats.get("pages_read", 0)
+                        print(f"📄 Page tracking: {start_page} → {end_page} ({pages_read} pages)")
+                    
+                    # ⏳ CLEANUP DURATION TRACKER
+                    if session.get("session_id"):
+                        remove_tracker(session["session_id"])
+                    
                     await supabase_client.save_session(
                         session_id=session.get("session_id", f"{int(time.time())}"),
                         user_name=session.get("user_name", "anonymous"),
@@ -2013,9 +2159,12 @@ async def websocket_recite(websocket: WebSocket):
                         word_status_map=wsm,  # NEW: From -r data
                         status="completed",
                         recite_time_seconds=recite_time_seconds,  # ⏱️ NEW: Tarteel-style time
-                        time_stats=time_stats  # ⏱️ NEW: Detailed time stats
+                        time_stats=time_stats,  # ⏱️ NEW: Detailed time stats
+                        start_page=start_page,  # 📄 NEW: Page tracking
+                        end_page=end_page,  # 📄 NEW: Page tracking
+                        pages_read=pages_read  # 📄 NEW: Page tracking
                     )
-                    print(f"[SUPABASE] Session completed - location: {final_location}")
+                    print(f"[SUPABASE] Session completed - location: {final_location}, pages: {start_page}→{end_page} ({pages_read})")
                 except Exception as e:
                     print(f"[WARN] Failed to save session: {e}")
 

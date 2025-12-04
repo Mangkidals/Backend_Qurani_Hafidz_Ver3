@@ -41,7 +41,7 @@ incomplete_surahs = []
 complete_surahs = []
 
 for surah in range(1, 115):
-    key = f"quran-q:{surah}"
+    key = f"q-{surah}"
     data = redis_client.client.get(key)
     
     if not data:
