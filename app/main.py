@@ -711,7 +711,7 @@ async def process_audio_binary(websocket: WebSocket, session_id: str, audio_data
         
         # Process if we have enough audio (3 seconds)
         sample_rate = 16000
-        chunk_duration = 3.0
+        chunk_duration = 1.5
         required_samples = int(sample_rate * chunk_duration)
         
         if len(session_data["audio_buffer"]) >= required_samples:
@@ -809,7 +809,7 @@ async def process_transcript(websocket: WebSocket, session_id: str, transcript: 
         
         # Check if we have enough audio for processing (e.g., 3 seconds)
         sample_rate = 16000
-        chunk_duration = 3.0
+        chunk_duration = 1.5
         required_samples = int(sample_rate * chunk_duration)
         
         if len(connection_data["audio_buffer"]) >= required_samples:
@@ -927,14 +927,15 @@ async def websocket_recite(websocket: WebSocket):
         "session_id": f"{int(time.time())}",  # Simple ID tanpa prefix
         "user_id": "anonymous",
         # Config defaults (akan di-override oleh client saat start)
+        # ⚡ OPTIMIZED FOR LOW LATENCY + HIGH ACCURACY
         "window_size": 2,
-        "min_confidence": 0.30,
+        "min_confidence": 0.55,  # ⬆️ From 0.30 → 0.55 (higher accuracy)
         "confirmation_buffer": {},
-        "confirmation_threshold": 2,
+        "confirmation_threshold": 1,  # ⬇️ From 2 → 1 (instant confirm)
         "tie_margin": 0.05,
-        "processing_delay": 0.8,
+        "processing_delay": 0.0,  # ⬇️ From 0.8 → 0.0 (no artificial delay)
         "stuck_count": 0,
-        "stuck_threshold": 5,
+        "stuck_threshold": 2,
         "pending_queue": [],
         "pending_cooldown": {},
         "silence_since": None,
@@ -1039,7 +1040,7 @@ async def websocket_recite(websocket: WebSocket):
         buffer_duration = buffer_samples / sample_rate
         session["buffer_duration"] = buffer_duration
 
-        queue_min_duration = session.get("queue_min_duration", 0.8)
+        queue_min_duration = session.get("queue_min_duration", 0.5)
         if buffer_duration < queue_min_duration:
             return
 
@@ -1047,7 +1048,7 @@ async def websocket_recite(websocket: WebSocket):
             return
 
         max_chunk_seconds = session.get("max_chunk_duration", 3.0)
-        max_chunk_seconds = min(max_chunk_seconds, session.get("max_buffer_duration", 4.5))
+        max_chunk_seconds = min(max_chunk_seconds, session.get("max_buffer_duration", 3.0))
         chunk_seconds = min(buffer_duration, max_chunk_seconds)
         slice_end = max(required_samples, int(chunk_seconds * sample_rate))
         slice_end = min(slice_end, buffer_samples)
@@ -1410,7 +1411,7 @@ async def websocket_recite(websocket: WebSocket):
         
         # 🛡️ CONFIRMATION BUFFER: Require multiple detections to prevent false jumps
         confirmation_buffer = session.get("confirmation_buffer", {})
-        confirmation_threshold = session.get("confirmation_threshold", 2)
+        confirmation_threshold = session.get("confirmation_threshold", 1)  # ⚡ Default 1 for instant
         
         # Increment confirmation count for detected ayah
         if best_ayah not in confirmation_buffer:
@@ -1796,15 +1797,16 @@ async def websocket_recite(websocket: WebSocket):
                 session["silence_since"] = None
                 
                 # 🎯 CONFIG: Allow client to configure search parameters (DYNAMIC - tidak hardcoded)
+                # ⚡ OPTIMIZED FOR LOW LATENCY + HIGH ACCURACY
                 session["window_size"] = int(message.get("window_size", 1))  # Default: 1 ayah (like Tarteel)
-                session["min_confidence"] = float(message.get("min_confidence", 0.30))  # Default: 30%
-                session["confirmation_threshold"] = int(message.get("confirmation_threshold", 2))  # Default: 2 detections
+                session["min_confidence"] = float(message.get("min_confidence", 0.55))  # ⬆️ 55% for accuracy
+                session["confirmation_threshold"] = int(message.get("confirmation_threshold", 1))  # ⬇️ 1 = instant
                 session["tie_margin"] = float(message.get("tie_margin", 0.05))  # 5% prefer expected ayah
-                session["processing_delay"] = float(message.get("processing_delay", 0.8))  # 0.8s delay for UX
+                session["processing_delay"] = float(message.get("processing_delay", 0.0))  # ⬇️ 0 = no delay
                 session["stuck_threshold"] = int(message.get("stuck_threshold", 5))  # Max stuck before reset
-                session["queue_min_duration"] = float(message.get("queue_min_duration", 0.8))
-                session["max_buffer_duration"] = float(message.get("max_buffer_duration", 4.5))
-                session["max_chunk_duration"] = float(message.get("max_chunk_duration", 3.0))
+                session["queue_min_duration"] = float(message.get("queue_min_duration", 0.5))
+                session["max_buffer_duration"] = float(message.get("max_buffer_duration", 3.0))
+                session["max_chunk_duration"] = float(message.get("max_chunk_duration", 1.5))
                 session["alignment_patience"] = int(message.get("alignment_patience", 3))
                 session["alignment_delta"] = float(message.get("alignment_delta", 0.05))
                 session["leap_margin"] = float(message.get("leap_margin", 0.06))
@@ -1915,7 +1917,7 @@ async def websocket_recite(websocket: WebSocket):
                 audio_array = np.frombuffer(audio_bytes, dtype=np.int16)
                 audio_float = (audio_array.astype(np.float32) / 32768.0).tolist()
                 session["audio_buffer"].extend(audio_float)
-                max_buffer_samples = int(sample_rate * session.get("max_buffer_duration", 4.5))
+                max_buffer_samples = int(sample_rate * session.get("max_buffer_duration", 3.0))
                 if len(session["audio_buffer"]) > max_buffer_samples:
                     session["audio_buffer"] = session["audio_buffer"][-max_buffer_samples:]
                 session["buffer_duration"] = len(session["audio_buffer"]) / sample_rate

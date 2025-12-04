@@ -259,9 +259,10 @@ class TextAligner:
                 similarity = self.calculate_similarity(trans_word, ref_word)
                 
                 # Determine status based on similarity threshold
-                if similarity >= 0.5:
+                # ⚡ OPTIMIZED: Higher thresholds for better accuracy
+                if similarity >= 0.60:  # ⬆️ From 0.50
                     status = "matched"
-                elif similarity >= 0.25:
+                elif similarity >= 0.35:  # ⬆️ From 0.25
                     status = "mismatched"
                 else:
                     status = "skipped"
@@ -323,10 +324,10 @@ class TextAligner:
         similarity = self.calculate_similarity(trans_norm, exp_norm)
         
         # Determine status based on threshold
-        # UPDATED: Lowered thresholds for better tolerance
-        if similarity >= 0.65:
+        # ⚡ OPTIMIZED: Higher thresholds for better accuracy
+        if similarity >= 0.70:  # ⬆️ From 0.65
             status = "correct"
-        elif similarity >= 0.35:
+        elif similarity >= 0.45:  # ⬆️ From 0.35
             status = "close"  # Hampir benar, tetap advance
         else:
             status = "incorrect"

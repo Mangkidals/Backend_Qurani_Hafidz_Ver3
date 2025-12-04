@@ -5,9 +5,9 @@ import torch
 class VADService:
     def __init__(self):
         """Simple energy-based VAD with rolling confidence."""
-        self.energy_threshold = 0.018
-        self.min_band_energy = 0.008
-        self.required_hits = 2
+        self.energy_threshold = 0.015
+        self.min_band_energy = 0.006
+        self.required_hits = 1
         self.rms_history = []
         self.history_size = 8
 
