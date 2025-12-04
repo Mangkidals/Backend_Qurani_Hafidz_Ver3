@@ -1171,6 +1171,17 @@ async def websocket_recite(websocket: WebSocket):
                 word_status = word_result["status"]  # matched, mismatched, close
                 word_ayah = word_result["ayah"]
                 word_idx = word_result["word_index"]
+                similarity = word_result.get("similarity", 0.0)
+                
+                # ⚠️ MINIMUM SIMILARITY THRESHOLD
+                # Jangan update word status jika similarity terlalu rendah (noise/tidak jelas)
+                # Threshold: 0.3 untuk mismatched, 0.5 untuk close/matched
+                MIN_SIMILARITY_THRESHOLD = 0.30
+                
+                if similarity < MIN_SIMILARITY_THRESHOLD and word_status == "mismatched":
+                    # Skip - similarity terlalu rendah, kemungkinan noise bukan kata yang dibaca
+                    print(f"⏭️ Skipping word {word_idx+1} - similarity {similarity:.2f} < {MIN_SIMILARITY_THRESHOLD} (noise)")
+                    continue
                 
                 # 💾 SAVE TO REDIS -r: Update word status immediately
                 update_word_status(
