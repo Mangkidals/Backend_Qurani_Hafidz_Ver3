@@ -118,7 +118,7 @@ quran_preloader = None
 
 @app.on_event("startup")
 async def startup_event():
-    """Initialize services on startup (LAZY LOADING - load when user opens recite)"""
+    """Initialize services on startup"""
     global quran_preloader
     
     print("=" * 60)
@@ -138,58 +138,72 @@ async def startup_event():
     await page_tracker.load_cache()
     print("[OK] PageTracker cache loaded")
     
+    # ✅ PRE-WARM: Load ALL 114 surahs into text_aligner cache (PARALLEL)
+    # This makes ALL user requests INSTANT
+    print("[CACHE] Pre-warming ALL 114 surahs in parallel...")
+    
+    async def warm_surah(surah_id):
+        try:
+            verses = await text_aligner.get_surah_verses(surah_id)
+            return 1 if verses else 0
+        except:
+            return 0
+    
+    # Load in batches of 20 for faster parallel loading
+    cached_count = 0
+    batch_size = 20
+    for i in range(0, 114, batch_size):
+        batch = range(i + 1, min(i + batch_size + 1, 115))
+        results = await asyncio.gather(*[warm_surah(s) for s in batch])
+        cached_count += sum(results)
+        print(f"  [CACHE] {min(i + batch_size, 114)}/114 surahs loaded...")
+    
+    print(f"[OK] {cached_count}/114 surahs cached in memory")
+    
     print("=" * 60)
 
 
 async def load_quran_for_session(session_id: str, surah: int) -> dict:
     """
-    Load Quran data for a specific session (LAZY LOADING)
-    Key: {session_id}-q
-    
-    NEW FORMAT: Only stores {"text": "..."} for each location
-    Example: {"114:1:1": {"text": "قُلْ"}, "114:1:2": {"text": "أَعُوذُ"}}
+    Initialize Redis -q and -r keys for session tracking.
+    OPTIMIZED: Use text_aligner.cache (pre-warmed) instead of Supabase fetch.
     """
-    if not redis_client.is_available() or not quran_preloader:
-        return {}
-    
     key = f"{session_id}-q"
     
-    # Check if already loaded for this session
-    existing = redis_client.client.get(key)
-    if existing:
-        cached_data = json.loads(existing)
-        if cached_data:
-            first_key = next(iter(cached_data.keys()), None)
-            if first_key:
-                cached_surah = int(first_key.split(":")[0])
-                if cached_surah == surah:
-                    print(f"[CACHE HIT] {key} - surah {surah} ({len(cached_data)} words)")
-                    return cached_data
-                else:
-                    print(f"[CACHE MISMATCH] {key} has surah {cached_surah}, need {surah} - reloading...")
-                    redis_client.client.delete(key)
-                    redis_client.client.delete(f"{session_id}-r")  # Also delete recitation status
+    # Check Redis cache first (untuk session yang sudah ada)
+    if redis_client.is_available():
+        try:
+            existing = redis_client.client.get(key)
+            if existing:
+                cached_data = json.loads(existing)
+                if cached_data:
+                    first_key = next(iter(cached_data.keys()), None)
+                    if first_key:
+                        cached_surah = int(first_key.split(":")[0])
+                        if cached_surah == surah:
+                            return cached_data
+        except:
+            pass
     
-    # Load from Supabase
-    print(f"[LOADING] Surah {surah} for session {session_id}...")
-    surah_data = await quran_preloader.load_surah_from_supabase(surah, force_reload=True)
-    
-    if surah_data:
-        # surah_data sudah dalam format {"1:1:1": {"text": "..."}, ...}
-        # Pastikan format sudah benar (hanya text)
+    # ✅ OPTIMIZED: Get from text_aligner.cache (INSTANT - no Supabase!)
+    if surah in text_aligner.cache:
+        verses = text_aligner.cache[surah]
         simplified_data = {}
-        for location, word_data in surah_data.items():
-            if isinstance(word_data, dict):
-                simplified_data[location] = {"text": word_data.get("text", "")}
-            else:
-                simplified_data[location] = {"text": str(word_data)}
         
-        # Save to Redis
-        redis_client.client.set(key, json.dumps(simplified_data, ensure_ascii=False), ex=86400)
-        print(f"[OK] Saved {len(simplified_data)} words for surah {surah} to {key}")
+        for verse in verses:
+            ayah_num = verse.get("number", 1)
+            words = verse.get("words", [])
+            for word_idx, word_text in enumerate(words):
+                location = f"{surah}:{ayah_num}:{word_idx + 1}"
+                simplified_data[location] = {"text": word_text}
         
-        # Initialize recitation status with all 0 (unread)
-        init_recitation_status(session_id, simplified_data)
+        # Save to Redis -q and initialize -r
+        if redis_client.is_available() and simplified_data:
+            try:
+                redis_client.client.set(key, json.dumps(simplified_data, ensure_ascii=False), ex=86400)
+                init_recitation_status(session_id, simplified_data)
+            except:
+                pass
         
         return simplified_data
     
@@ -285,6 +299,72 @@ def status_code_to_string(code: int) -> str:
     """Convert numeric code to status string"""
     mapping = {0: "pending", 1: "mismatched", 2: "close", 3: "matched"}
     return mapping.get(code, "pending")
+
+
+# # ==============================================================================
+# # 🔍 SURAH MISMATCH DETECTION
+# # ==============================================================================
+
+# # Common surahs to check for mismatch (short surahs that users often read)
+# COMMON_SURAH_IDS = [1, 112, 113, 114, 36, 67, 78, 55, 56, 2, 3, 18]
+
+# async def detect_surah_from_transcript(transcript: str, current_surah: int, text_aligner) -> dict:
+#     """
+#     Detect which surah a transcript might belong to when similarity is low.
+    
+#     Args:
+#         transcript: The transcribed text
+#         current_surah: The surah that was configured for this session
+#         text_aligner: TextAlignment instance for similarity calculation
+        
+#     Returns:
+#         dict with {detected_surah, detected_ayah, similarity, is_mismatch}
+#     """
+#     if not transcript or len(transcript.strip()) < 5:
+#         return {"is_mismatch": False}
+    
+#     best_match = {
+#         "detected_surah": current_surah,
+#         "detected_ayah": 1,
+#         "similarity": 0.0,
+#         "surah_name": None,
+#         "is_mismatch": False
+#     }
+    
+#     # Check against common surahs (excluding current)
+#     surahs_to_check = [s for s in COMMON_SURAH_IDS if s != current_surah]
+    
+#     for surah_id in surahs_to_check:
+#         try:
+#             verses = await text_aligner.get_surah_verses(surah_id)
+#             if not verses:
+#                 continue
+            
+#             # Check first 10 ayahs of each surah (performance optimization)
+#             for verse in verses[:10]:
+#                 ayah_num = verse.get("ayah", verse.get("verse_number", 1))
+#                 ref_text = verse.get("text", "")
+                
+#                 if not ref_text:
+#                     continue
+                
+#                 similarity = text_aligner.calculate_similarity(transcript, ref_text)
+                
+#                 if similarity > best_match["similarity"]:
+#                     best_match["detected_surah"] = surah_id
+#                     best_match["detected_ayah"] = ayah_num
+#                     best_match["similarity"] = similarity
+#                     best_match["surah_name"] = verse.get("surah_name", f"Surah {surah_id}")
+                    
+#         except Exception as e:
+#             print(f"⚠️ Error checking surah {surah_id}: {e}")
+#             continue
+    
+#     # Consider it a mismatch if we found a better match in another surah
+#     if best_match["detected_surah"] != current_surah and best_match["similarity"] >= 0.40:
+#         best_match["is_mismatch"] = True
+    
+#     return best_match
 
 
 def recitation_to_word_status_map(session_id: str) -> dict:
@@ -945,12 +1025,12 @@ async def websocket_recite(websocket: WebSocket):
         "pending_queue": [],
         "pending_cooldown": {},
         "silence_since": None,
-        "hold_duration": 3.0,
+        "hold_duration": 1.0,  # ⚡ FAST: 1s hold (was 3s) untuk emit lebih cepat
         "buffer_duration": 0.0,
     }
 
     sample_rate = 16000
-    chunk_duration = 1.5  # ⚡ Reduced from 3.0s to 1.5s for faster response
+    chunk_duration = 0.8  # ⚡ FAST: 0.8s untuk feedback lebih cepat (was 1.5s)
     required_samples = int(sample_rate * chunk_duration)
     
     def evaluate_tartib(detected_ayah: int, allow_skip: bool = True) -> dict:
@@ -969,10 +1049,13 @@ async def websocket_recite(websocket: WebSocket):
         
         print(f"🎯 Evaluating tartib: detected={detected_ayah}, expected={expected}")
         
+        # Get max ayah to prevent expected_ayah from exceeding surah length
+        max_ayah = len(session.get("verses", [])) or 999
+        
         if detected_ayah == expected:
             # 🟩 Correct sequence
             tartib[detected_ayah] = "correct"
-            session["expected_ayah"] = detected_ayah + 1
+            session["expected_ayah"] = min(detected_ayah + 1, max_ayah)  # Cap at max ayah
             print(f"✅ Ayah {detected_ayah}: CORRECT (in sequence)")
             
         elif detected_ayah > expected:
@@ -987,7 +1070,7 @@ async def websocket_recite(websocket: WebSocket):
                         print(f"❌ Ayah {i}: SKIPPED (jumped over)")
                 
                 tartib[detected_ayah] = "correct"
-                session["expected_ayah"] = detected_ayah + 1
+                session["expected_ayah"] = min(detected_ayah + 1, max_ayah)  # Cap at max ayah
                 print(f"✅ Ayah {detected_ayah}: CORRECT (but some ayahs skipped)")
             
         else:  # detected < expected
@@ -1209,36 +1292,11 @@ async def websocket_recite(websocket: WebSocket):
                     position=word_idx  # position is 0-indexed
                 )
                 
-                # ✅ Save to Supabase every 5 words (persist position in case of disconnect)
+                # ✅ Track progress in memory (NO auto-save to Supabase during recording)
                 total_words_processed = session.get("total_words_processed", 0) + 1
                 session["total_words_processed"] = total_words_processed
-                if total_words_processed % 5 == 0:
-                    try:
-                        current_location = f"{session['surah']}:{word_ayah}:{word_idx + 1}"
-                        # Convert -r data to word_status_map format for Supabase
-                        wsm = recitation_to_word_status_map(session["session_id"])
-                        stats = calculate_stats_from_recitation(session["session_id"])
-                        
-                        await supabase_client.save_session(
-                            session_id=session["session_id"],
-                            user_name=session.get("user_name", "anonymous"),
-                            surah_id=session["surah"],
-                            ayah=word_ayah,
-                            matched=stats.get("accuracy", 0.0),
-                            errors=0.0,
-                            skipped=0.0,
-                            position=word_idx,
-                            location=current_location,
-                            mode=session.get("mode", "surah"),
-                            page_number=session.get("page_number"),
-                            juz_number=session.get("juz_number"),
-                            user_uuid=session.get("user_uuid"),
-                            word_status_map=wsm,  # NEW: From -r data
-                            status="active"
-                        )
-                        print(f"💾 Auto-save to Supabase: word {total_words_processed}, location {current_location}")
-                    except Exception as e:
-                        print(f"⚠️ Auto-save failed: {e}")
+                # Update location in memory only
+                session["location"] = f"{session['surah']}:{word_ayah}:{word_idx + 1}"
                 
                 await websocket.send_json({
                     "type": "word_feedback",
@@ -1261,42 +1319,15 @@ async def websocket_recite(websocket: WebSocket):
                 await word_proc.load_ayah_words(session["surah"], next_ayah)
                 print(f"📖 Loaded next ayah: {next_ayah}")
                 
-                # ✅ UPDATE: Save progress to Supabase on every ayah completion
-                try:
-                    current_location = f"{session['surah']}:{next_ayah}:1"
-                    session["location"] = current_location
-                    session["current_ayah"] = next_ayah
-                    session["current_word"] = 1
-                    
-                    # Convert -r data to word_status_map for Supabase
-                    wsm = recitation_to_word_status_map(session["session_id"])
-                    stats = calculate_stats_from_recitation(session["session_id"])
-                    
-                    await supabase_client.save_session(
-                        session_id=session["session_id"],
-                        user_name=session.get("user_name", "anonymous"),
-                        surah_id=session["surah"],
-                        ayah=next_ayah,
-                        matched=stats.get("accuracy", 0.0),
-                        errors=0.0,
-                        skipped=0.0,
-                        position=0,
-                        location=current_location,
-                        mode=session.get("mode", "surah"),
-                        page_number=session.get("page_number"),
-                        juz_number=session.get("juz_number"),
-                        user_uuid=session.get("user_uuid"),
-                        word_status_map=wsm,  # NEW: From -r data
-                        status="active"
-                    )
-                    print(f"💾 Saved progress to Supabase: ayah {next_ayah}, location {current_location}")
-                except Exception as e:
-                    print(f"⚠️ Failed to save progress to Supabase: {e}")
+                # ✅ Update progress in MEMORY only (no Supabase save during recording)
+                session["location"] = f"{session['surah']}:{next_ayah}:1"
+                session["current_ayah"] = next_ayah
+                session["current_word"] = 1
                 
                 # Kirim notifikasi ayah complete ke frontend
                 await websocket.send_json({
                     "type": "ayah_complete",
-                    "surah": session["surah"],  # ✅ Kirim surah
+                    "surah": session["surah"],
                     "ayah": completed_ayah,
                     "next_ayah": next_ayah
                 })
@@ -1311,7 +1342,8 @@ async def websocket_recite(websocket: WebSocket):
             session["verses"] = await text_aligner.get_surah_verses(session["surah"]) or []
 
         # 🎯 WINDOWED SEARCH: Search only in window around expected ayah to prevent far jumps
-        expected = session.get("expected_ayah", 1)
+        max_ayah = len(session["verses"]) if session["verses"] else 999
+        expected = min(session.get("expected_ayah", 1), max_ayah)  # Cap at max ayah
         window_size = session.get("window_size", 5)
         min_confidence = session.get("dynamic_min_confidence", session.get("min_confidence", 0.45))
         if session.get("miss_streak", 0) >= 2:
@@ -1517,8 +1549,10 @@ async def websocket_recite(websocket: WebSocket):
                 print(f"⚠️ Stuck detection: Same ayah {best_ayah} detected {session['stuck_count']} times (expected: {expected})")
                 
                 if session["stuck_count"] >= session.get("stuck_threshold", 5):
-                    print(f"🔄 STUCK! Resetting expected_ayah to {best_ayah + 1}")
-                    session["expected_ayah"] = best_ayah + 1
+                    max_ayah_stuck = len(session.get("verses", [])) or 999
+                    new_expected = min(best_ayah + 1, max_ayah_stuck)
+                    print(f"🔄 STUCK! Resetting expected_ayah to {new_expected}")
+                    session["expected_ayah"] = new_expected
                     session["stuck_count"] = 0
             else:
                 session["stuck_count"] = 0
@@ -1673,72 +1707,63 @@ async def websocket_recite(websocket: WebSocket):
                 # LOCATION: Format "surah:ayah:word" (e.g., "36:1:5")
                 session["location"] = f"{session['surah']}:{session['current_ayah']}:{session['current_word']}"
                 
-                # USER INFO - Fetch from user_profiles if user_uuid provided
+                # USER INFO - Use data from message directly (no Supabase fetch for speed)
                 session["user_uuid"] = message.get("user_uuid")
                 session["user_email"] = message.get("user_email", "")
-                session["user_name"] = "anonymous"
-                
-                if session["user_uuid"]:
-                    # Fetch user profile from Supabase
-                    user_profile = await supabase_client.get_user_profile(session["user_uuid"])
-                    if user_profile:
-                        session["user_name"] = user_profile.get("full_name") or user_profile.get("email", "anonymous")
-                        session["user_email"] = user_profile.get("email", session["user_email"])
-                        print(f"[USER] Loaded profile: {session['user_name']} ({session['user_email']})")
-                    else:
-                        print(f"[USER] Profile not found for {session['user_uuid']}, using anonymous")
-                
-                session["user_id"] = session["user_name"]  # Use name as user_id for display
+                # ✅ OPTIMIZED: Use user_name from message or default (skip Supabase fetch)
+                session["user_name"] = message.get("user_name") or message.get("user_email", "").split("@")[0] or "anonymous"
+                session["user_id"] = session["user_name"]
                 
                 # =====================================================
-                # 🚦 RATE LIMIT CHECK
+                # 🚦 RATE LIMIT CHECK (DISABLED FOR TESTING)
                 # =====================================================
                 is_resume = bool(message.get("session_id"))
                 rate_limit_info = None
                 
-                if session["user_uuid"] and not is_resume:
-                    # Check rate limit for new sessions only
-                    rate_check = redis_client.check_rate_limit(session["user_uuid"], "sessions")
-                    rate_limit_info = rate_check
-                    
-                    if not rate_check.get("allowed", True):
-                        # Rate limit exceeded - send error and don't start session
-                        reset_hours = rate_check.get("reset_in_seconds", 0) // 3600
-                        reset_mins = (rate_check.get("reset_in_seconds", 0) % 3600) // 60
-                        
-                        await websocket.send_json({
-                            "type": "error",
-                            "code": "RATE_LIMIT_EXCEEDED",
-                            "message": f"Batas harian tercapai ({rate_check.get('limit', 3)} sesi/hari)",
-                            "rate_limit": {
-                                "current": rate_check.get("current", 0),
-                                "limit": rate_check.get("limit", 3),
-                                "remaining": 0,
-                                "reset_in_seconds": rate_check.get("reset_in_seconds", 0),
-                                "reset_in_hours": reset_hours,
-                                "reset_in_minutes": reset_mins,
-                                "plan": rate_check.get("plan", "free")
-                            }
-                        })
-                        print(f"[RATE_LIMIT] User {session['user_uuid']} exceeded daily limit ({rate_check.get('current')}/{rate_check.get('limit')})")
-                        continue  # Skip this message, wait for next
-                    
-                    # Increment session counter for new session
-                    redis_client.increment_rate_limit(session["user_uuid"], "sessions")
-                    print(f"[RATE_LIMIT] User {session['user_uuid']}: {rate_check.get('current', 0)+1}/{rate_check.get('limit')} sessions today")
-                elif is_resume:
-                    # For resume, just get the current status without incrementing
-                    if session["user_uuid"]:
-                        rate_limit_info = redis_client.check_rate_limit(session["user_uuid"], "sessions")
-                        print(f"[RATE_LIMIT] Resume session - {rate_limit_info.get('current', 0)}/{rate_limit_info.get('limit')} sessions today")
+                # # COMMENTED OUT FOR TESTING - Rate limit disabled
+                # if session["user_uuid"] and not is_resume:
+                #     # Check rate limit for new sessions only
+                #     rate_check = redis_client.check_rate_limit(session["user_uuid"], "sessions")
+                #     rate_limit_info = rate_check
+                #     
+                #     if not rate_check.get("allowed", True):
+                #         # Rate limit exceeded - send error and don't start session
+                #         reset_hours = rate_check.get("reset_in_seconds", 0) // 3600
+                #         reset_mins = (rate_check.get("reset_in_seconds", 0) % 3600) // 60
+                #         
+                #         await websocket.send_json({
+                #             "type": "error",
+                #             "code": "RATE_LIMIT_EXCEEDED",
+                #             "message": f"Batas harian tercapai ({rate_check.get('limit', 3)} sesi/hari)",
+                #             "rate_limit": {
+                #                 "current": rate_check.get("current", 0),
+                #                 "limit": rate_check.get("limit", 3),
+                #                 "remaining": 0,
+                #                 "reset_in_seconds": rate_check.get("reset_in_seconds", 0),
+                #                 "reset_in_hours": reset_hours,
+                #                 "reset_in_minutes": reset_mins,
+                #                 "plan": rate_check.get("plan", "free")
+                #             }
+                #         })
+                #         print(f"[RATE_LIMIT] User {session['user_uuid']} exceeded daily limit ({rate_check.get('current')}/{rate_check.get('limit')})")
+                #         continue  # Skip this message, wait for next
+                #     
+                #     # Increment session counter for new session
+                #     redis_client.increment_rate_limit(session["user_uuid"], "sessions")
+                #     print(f"[RATE_LIMIT] User {session['user_uuid']}: {rate_check.get('current', 0)+1}/{rate_check.get('limit')} sessions today")
+                # elif is_resume:
+                #     # For resume, just get the current status without incrementing
+                #     if session["user_uuid"]:
+                #         rate_limit_info = redis_client.check_rate_limit(session["user_uuid"], "sessions")
+                #         print(f"[RATE_LIMIT] Resume session - {rate_limit_info.get('current', 0)}/{rate_limit_info.get('limit')} sessions today")
                 
                 # Store rate limit info in session for later use
                 session["rate_limit"] = rate_limit_info
                 
-                # 📖 LAZY LOAD: Load Quran data untuk surah ini saja ke Redis
-                # Key: {session_id}-q
-                quran_data = await load_quran_for_session(session["session_id"], session["surah"])
-                print(f"[QURAN] Loaded {len(quran_data)} words for surah {session['surah']}")
+                # ✅ OPTIMIZED: Load Quran data in BACKGROUND (non-blocking)
+                # text_aligner.cache sudah di-warm saat startup, jadi ini untuk Redis saja
+                asyncio.create_task(load_quran_for_session(session["session_id"], session["surah"]))
+                print(f"[QURAN] Loading surah {session['surah']} in background...")
                 
                 # ✅ CHECK: Apakah ada session sebelumnya untuk user+surah ini?
                 # Jika ada, RESTORE dari -r (recitation status) - TIDAK RESET
@@ -1812,27 +1837,8 @@ async def websocket_recite(websocket: WebSocket):
                     "created_at": existing_session.get("created_at", time.time()) if existing_session else time.time(),
                 })
                 
-                # 💾 SAVE to Supabase (create session record)
-                try:
-                    await supabase_client.save_session(
-                        session_id=session["session_id"],
-                        user_name=session["user_name"],
-                        surah_id=session["surah"],
-                        ayah=session["current_ayah"],
-                        matched=0.0,
-                        errors=0.0,
-                        skipped=0.0,
-                        position=session["current_word"] - 1,
-                        location=session["location"],
-                        mode=session["mode"],
-                        page_number=session["page_number"],
-                        juz_number=session["juz_number"],
-                        user_uuid=session["user_uuid"],
-                        status="active"
-                    )
-                    print(f"[SUPABASE] Session {session['session_id']} created - mode: {session['mode']}, location: {session['location']}")
-                except Exception as e:
-                    print(f"[WARN] Failed to save session to Supabase: {e}")
+                # ✅ NO SAVE to Supabase on session start - will save only at END (PAUSE/STOP/DISCONNECT)
+                print(f"[SESSION] {session['session_id']} initialized - mode: {session['mode']}, location: {session['location']}")
                 
                 # 📝 Initialize word processor for per-word processing
                 # ✅ Load from current_ayah (bukan selalu 1) untuk resume session
@@ -1864,15 +1870,15 @@ async def websocket_recite(websocket: WebSocket):
                 
                 # 🎯 CONFIG: Allow client to configure search parameters (DYNAMIC - tidak hardcoded)
                 # ⚡ OPTIMIZED FOR LOW LATENCY + HIGH ACCURACY
-                session["window_size"] = int(message.get("window_size", 1))  # Default: 1 ayah (like Tarteel)
+                session["window_size"] = int(message.get("window_size", 2))  # Default: 1 ayah (like Tarteel)
                 session["min_confidence"] = float(message.get("min_confidence", 0.55))  # ⬆️ 55% for accuracy
                 session["confirmation_threshold"] = int(message.get("confirmation_threshold", 1))  # ⬇️ 1 = instant
                 session["tie_margin"] = float(message.get("tie_margin", 0.05))  # 5% prefer expected ayah
                 session["processing_delay"] = float(message.get("processing_delay", 0.0))  # ⬇️ 0 = no delay
                 session["stuck_threshold"] = int(message.get("stuck_threshold", 5))  # Max stuck before reset
-                session["queue_min_duration"] = float(message.get("queue_min_duration", 0.5))
-                session["max_buffer_duration"] = float(message.get("max_buffer_duration", 3.0))
-                session["max_chunk_duration"] = float(message.get("max_chunk_duration", 1.5))
+                session["queue_min_duration"] = float(message.get("queue_min_duration", 0.3))  # ⚡ FAST: 0.3s (was 0.5s)
+                session["max_buffer_duration"] = float(message.get("max_buffer_duration", 2.0))  # ⚡ FAST: 2s (was 3s)
+                session["max_chunk_duration"] = float(message.get("max_chunk_duration", 0.8))  # ⚡ FAST: 0.8s (was 1.5s)
                 session["alignment_patience"] = int(message.get("alignment_patience", 3))
                 session["alignment_delta"] = float(message.get("alignment_delta", 0.05))
                 session["leap_margin"] = float(message.get("leap_margin", 0.06))
@@ -1882,8 +1888,8 @@ async def websocket_recite(websocket: WebSocket):
                 session["leap_confidence"] = float(message.get("leap_confidence", session["min_confidence"] + 0.12))
                 session["leap_delta"] = float(message.get("leap_delta", 0.08))
                 session["backtrack_confidence"] = float(message.get("backtrack_confidence", session["min_confidence"] + 0.1))
-                session["cooldown_window"] = float(message.get("cooldown_window", 2.5))
-                session["hold_duration"] = float(message.get("hold_duration", 3.0))
+                session["cooldown_window"] = float(message.get("cooldown_window", 1.5))  # ⚡ FAST: 1.5s (was 2.5s)
+                session["hold_duration"] = float(message.get("hold_duration", 1.0))  # ⚡ FAST: 1s (was 3s)
                 session["base_min_confidence"] = session["min_confidence"]
                 session["dynamic_min_confidence"] = session["min_confidence"]
                 session["buffer_duration"] = 0.0
@@ -1894,54 +1900,19 @@ async def websocket_recite(websocket: WebSocket):
                 session["enable_makharij_analysis"] = bool(message.get("enable_makharij_analysis", True))
                 session["audio_quality_alerts"] = bool(message.get("audio_quality_alerts", True))
                 
-                # ⏱️ TARTEEL-STYLE TIME TRACKING: Initialize time tracker
+                # ⏱️ Initialize trackers (time, page, duration)
                 tarteel_time_trackers[session["session_id"]] = TarteelStyleTimeTracker(session["session_id"])
-                print(f"⏱️ Time tracker initialized for session {session['session_id']}")
-                
-                # 📄 PAGE TRACKING: Initialize page tracker for session
                 session["page_tracker"] = SessionPageTracker(session["session_id"], page_tracker)
-                # Set initial page from starting location
                 session["page_tracker"].on_location_change(session["surah"], session["current_ayah"])
-                print(f"📄 Page tracker initialized - Start page: {session['page_tracker'].start_page}")
-                
-                # ⏳ DURATION LIMIT: Initialize duration tracker based on user plan
-                user_plan = session.get("rate_limit", {}).get("plan", "free")
+                user_plan = "free"
                 session["duration_tracker"] = get_or_create_tracker(session["session_id"], user_plan)
-                print(f"⏳ Duration tracker initialized - Plan: {user_plan}, Limit: {session['duration_tracker'].max_duration_seconds // 60} min")
                 
-                print(f"🎆 New tartib session for Surah {session['surah']}")
-                print(f"  🔍 Window: ±{session['window_size']} ayahs")
-                print(f"  🎯 Min confidence: {session['min_confidence']*100}%")
-                print(f"  🛡️ Confirmation: {session['confirmation_threshold']} detections")
-                print(f"  🤝 Tie margin: {session['tie_margin']*100}% (prefer expected)")
-                print(f"  🚨 Stuck threshold: {session['stuck_threshold']} times")
-                print(f"  ⏳ Processing delay: {session['processing_delay']}s (untuk UX natural)")
-                print(f"  🎚️ Queue min duration: {session['queue_min_duration']}s")
-                print(f"  🎚️ Max buffer duration: {session['max_buffer_duration']}s")
-                print(f"  🎚️ Max chunk duration: {session['max_chunk_duration']}s")
-                print(f"  🔁 Alignment patience: {session['alignment_patience']} chunks")
-                print(f"  🪜 Leap margin: {session['leap_margin']*100:.1f}%")
-                print(f"  🔄 Success overlap retained: {session['success_overlap']}s")
-                print(f"  🚀 Max leap without strong confidence: {session['max_leap']} ayahs")
-                print(f"  ↩️ Max backtrack without strong confidence: {session['max_backtrack']} ayahs")
-                print(f"  🕒 Cooldown window: {session['cooldown_window']}s before finalizing ayah")
-                print(f"  🔇 Hold duration: {session['hold_duration']}s of silence before emit")
-                if AUDIO_QUALITY_AVAILABLE:
-                    print(f"  🎙️ Audio enhancement: {'enabled' if session['enable_audio_enhancement'] else 'disabled'}")
-                if TAJWEED_AVAILABLE:
-                    print(f"  📖 Tajweed analysis: {'enabled' if session['enable_tajweed_analysis'] else 'disabled'}")
-                    print(f"  🗣️ Makharij analysis: {'enabled' if session['enable_makharij_analysis'] else 'disabled'}")
+                # ✅ Single log line for session start (fast)
+                print(f"🚀 Session {session['session_id']}: Surah {session['surah']}, Ayah {session['current_ayah']}, Page {session['page_tracker'].start_page}")
                 
                 # ✅ Get word colors from -r for frontend
                 wsm = recitation_to_word_status_map(session["session_id"])
                 stats = calculate_stats_from_recitation(session["session_id"])
-                
-                # DEBUG: Log what's being sent
-                wsm_count = sum(len(words) for words in wsm.values()) if wsm else 0
-                print(f"[DEBUG] Sending word_status_map with {len(wsm)} ayahs, {wsm_count} words")
-                print(f"[DEBUG] Stats: {stats}")
-                if wsm:
-                    print(f"[DEBUG] Sample wsm: {dict(list(wsm.items())[:2])}")
                 
                 # Build rate limit response
                 rate_limit_response = None
@@ -2034,33 +2005,34 @@ async def websocket_recite(websocket: WebSocket):
                     session["audio_buffer"] = session["audio_buffer"][-max_buffer_samples:]
                 session["buffer_duration"] = len(session["audio_buffer"]) / sample_rate
                 
-                # ⏳ DURATION LIMIT CHECK: Check if session duration limit reached
-                if session.get("duration_tracker"):
-                    dt = session["duration_tracker"]
-                    duration_status = dt.check_status()
-                    
-                    # Send warning when 3 minutes remaining (only once)
-                    if dt.should_send_warning():
-                        await websocket.send_json({
-                            "type": "duration_warning",
-                            "remaining_seconds": duration_status["remaining_seconds"],
-                            "remaining_formatted": duration_status["remaining_formatted"],
-                            "message": f"Sisa waktu {duration_status['remaining_formatted']}"
-                        })
-                        print(f"⚠️ Duration warning sent - {duration_status['remaining_formatted']} remaining")
-                    
-                    # Auto-pause when limit exceeded (free users only)
-                    if dt.is_limit_exceeded() and not dt.user_plan == "premium":
-                        await websocket.send_json({
-                            "type": "duration_limit",
-                            "message": "Batas waktu 15 menit tercapai",
-                            "elapsed_seconds": duration_status["elapsed_seconds"],
-                            "elapsed_formatted": duration_status["elapsed_formatted"]
-                        })
-                        print(f"🛑 Duration limit reached - Auto-pausing session")
-                        # Trigger auto-pause (same as pause command)
-                        session["auto_paused"] = True
-                        continue  # Skip processing, wait for upgrade or end
+                # ⏳ DURATION LIMIT CHECK (DISABLED FOR TESTING)
+                # # COMMENTED OUT FOR TESTING - Duration limit disabled
+                # if session.get("duration_tracker"):
+                #     dt = session["duration_tracker"]
+                #     duration_status = dt.check_status()
+                #     
+                #     # Send warning when 3 minutes remaining (only once)
+                #     if dt.should_send_warning():
+                #         await websocket.send_json({
+                #             "type": "duration_warning",
+                #             "remaining_seconds": duration_status["remaining_seconds"],
+                #             "remaining_formatted": duration_status["remaining_formatted"],
+                #             "message": f"Sisa waktu {duration_status['remaining_formatted']}"
+                #         })
+                #         print(f"⚠️ Duration warning sent - {duration_status['remaining_formatted']} remaining")
+                #     
+                #     # Auto-pause when limit exceeded (free users only)
+                #     if dt.is_limit_exceeded() and not dt.user_plan == "premium":
+                #         await websocket.send_json({
+                #             "type": "duration_limit",
+                #             "message": "Batas waktu 15 menit tercapai",
+                #             "elapsed_seconds": duration_status["elapsed_seconds"],
+                #             "elapsed_formatted": duration_status["elapsed_formatted"]
+                #         })
+                #         print(f"🛑 Duration limit reached - Auto-pausing session")
+                #         # Trigger auto-pause (same as pause command)
+                #         session["auto_paused"] = True
+                #         continue  # Skip processing, wait for upgrade or end
                 
                 # 🚀 CONTINUOUS REAL-TIME PROCESSING: Process setiap audio chunk masuk
                 # Tidak menunggu stop recording, langsung process dan kirim feedback
@@ -2225,6 +2197,17 @@ async def websocket_recite(websocket: WebSocket):
                         time_stats = tracker.get_stats()
                         print(f"⏱️ Pause time: {time_stats['recite_time_minutes']:.2f} min recite, {time_stats['voice_percentage']:.1f}% voice")
                     
+                    # 📄 GET PAGE TRACKING STATS for pause
+                    start_page = None
+                    end_page = None
+                    pages_read = 0
+                    if session.get("page_tracker"):
+                        pt = session["page_tracker"]
+                        page_stats = pt.get_stats()
+                        start_page = page_stats.get("start_page")
+                        end_page = page_stats.get("end_page")
+                        pages_read = page_stats.get("pages_read", 0)
+                    
                     await supabase_client.save_session(
                         session_id=session["session_id"],
                         user_name=session.get("user_name", "anonymous"),
@@ -2242,9 +2225,12 @@ async def websocket_recite(websocket: WebSocket):
                         word_status_map=wsm,  # NEW: From -r data
                         status="paused",
                         recite_time_seconds=recite_time_seconds,  # ⏱️ NEW: Tarteel-style time
-                        time_stats=time_stats  # ⏱️ NEW: Detailed time stats
+                        time_stats=time_stats,  # ⏱️ NEW: Detailed time stats
+                        start_page=start_page,  # 📄 FIX: Add page tracking
+                        end_page=end_page,  # 📄 FIX: Add page tracking
+                        pages_read=pages_read  # 📄 FIX: Add page tracking
                     )
-                    print(f"💾 Session saved to Supabase on PAUSE: {current_location}")
+                    print(f"💾 Session saved to Supabase on PAUSE: {current_location}, pages: {start_page}→{end_page} ({pages_read})")
                 except Exception as e:
                     print(f"⚠️ Failed to save session on pause: {e}")
                 
@@ -2325,9 +2311,10 @@ async def websocket_recite(websocket: WebSocket):
                 session["user_uuid"] = saved_data.get("user_uuid")
                 session["status"] = "active"
                 
-                # Load Quran data (this also initializes -r if not exists)
-                quran_data = await load_quran_for_session(session["session_id"], session["surah"])
+                # ✅ OPTIMIZED: Load verses from memory cache (pre-warmed on startup)
                 session["verses"] = await text_aligner.get_surah_verses(session["surah"]) or []
+                # Redis loading in background
+                asyncio.create_task(load_quran_for_session(session["session_id"], session["surah"]))
                 
                 # Initialize word processor at correct position
                 word_proc = WordProcessor(text_aligner)
@@ -2360,6 +2347,95 @@ async def websocket_recite(websocket: WebSocket):
 
     except WebSocketDisconnect:
         print("/ws/recite disconnected")
+        
+        # ✅ FIX BUG #1: Save session on disconnect (triggers will fire!)
+        if session and session.get("session_id"):
+            try:
+                # Determine status: completed if read all ayahs, otherwise paused
+                total_ayahs = len(session.get("verses", []))
+                current_ayah = session.get("current_ayah", 1)
+                current_word = session.get("current_word", 1)
+                
+                if total_ayahs > 0 and current_ayah >= total_ayahs:
+                    final_status = "completed"
+                else:
+                    final_status = "paused"
+                
+                # Get page tracking stats
+                start_page = None
+                end_page = None
+                pages_read = 0
+                if session.get("page_tracker"):
+                    pt = session["page_tracker"]
+                    page_stats = pt.get_stats()
+                    start_page = page_stats.get("start_page")
+                    end_page = page_stats.get("end_page")
+                    pages_read = page_stats.get("pages_read", 0)
+                
+                # Build location string
+                final_location = f"{session.get('surah', 1)}:{current_ayah}:{current_word}"
+                
+                # Get word status map and stats from Redis
+                wsm = recitation_to_word_status_map(session["session_id"])
+                stats = calculate_stats_from_recitation(session["session_id"])
+                
+                # Get recite time from tracker
+                recite_time_seconds = 0
+                time_stats = {}
+                if session["session_id"] in tarteel_time_trackers:
+                    tracker = tarteel_time_trackers[session["session_id"]]
+                    recite_time_seconds = int(tracker.get_recite_time())
+                    time_stats = tracker.get_stats()
+                
+                print(f"💾 Saving session on disconnect:")
+                print(f"   Session ID: {session['session_id']}")
+                print(f"   Status: {final_status}")
+                print(f"   Location: {final_location}")
+                print(f"   Ayah: {current_ayah}/{total_ayahs}")
+                print(f"   Pages: {start_page}→{end_page} ({pages_read} pages)")
+                
+                # Save to Supabase (matching PAUSE handler signature)
+                await supabase_client.save_session(
+                    session_id=session["session_id"],
+                    user_name=session.get("user_name", "anonymous"),
+                    surah_id=session.get("surah", 1),
+                    ayah=current_ayah,
+                    matched=stats.get("accuracy", 0.0),
+                    errors=0.0,
+                    skipped=0.0,
+                    position=current_word - 1,
+                    location=final_location,
+                    mode=session.get("mode", "surah"),
+                    page_number=session.get("page_number"),
+                    juz_number=session.get("juz_number"),
+                    user_uuid=session.get("user_uuid"),
+                    word_status_map=wsm,
+                    status=final_status,
+                    recite_time_seconds=recite_time_seconds,
+                    time_stats=time_stats,
+                    start_page=start_page,
+                    end_page=end_page,
+                    pages_read=pages_read
+                )
+                
+                print(f"✅ Session saved on disconnect: {final_status}")
+                
+                # Cleanup Redis keys
+                if redis_client.is_available():
+                    redis_client.client.delete(f"{session['session_id']}-q")
+                    redis_client.client.delete(f"{session['session_id']}-r")
+                
+                # Cleanup trackers
+                if session["session_id"] in tarteel_time_trackers:
+                    del tarteel_time_trackers[session["session_id"]]
+                if session["session_id"] in word_processor_instances:
+                    del word_processor_instances[session["session_id"]]
+                    
+            except Exception as save_error:
+                print(f"⚠️ Failed to save session on disconnect: {save_error}")
+                import traceback
+                print(f"   Traceback: {traceback.format_exc()}")
+                
     except Exception as e:
         import traceback
         print(f"/ws/recite error: {e}")

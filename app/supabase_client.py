@@ -106,6 +106,10 @@ class SupabaseClient:
                 if user_uuid:
                     payload["user_uuid"] = user_uuid
                 
+                # DEBUG: Log integer fields to find "33.3" issue
+                print(f"[DEBUG SAVE] Integer fields: surah_id={surah_id}({type(surah_id).__name__}), ayah={ayah}({type(ayah).__name__}), position={position}({type(position).__name__})")
+                print(f"[DEBUG SAVE] Page fields: page_number={page_number}, start_page={start_page}, end_page={end_page}, pages_read={pages_read}")
+                
                 # Try UPSERT first (POST with on_conflict)
                 upsert_url = f"{self.supabase_url}/rest/v1/live_sessions?on_conflict=session_id"
                 headers = {**self.headers, "Prefer": "resolution=merge-duplicates"}
