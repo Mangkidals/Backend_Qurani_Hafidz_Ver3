@@ -231,6 +231,102 @@ class TextAligner:
         
         return SequenceMatcher(None, str1_normalized, str2_normalized).ratio()
     
+    def calculate_ayah_similarity(self, transcription: str, ayah_text: str, use_loose: bool = False) -> dict:
+        """
+        🎯 IMPROVED: Calculate similarity between transcription and ayah using WORD-LEVEL matching.
+        
+        Instead of comparing full transcription vs full ayah (which gives low scores),
+        this method finds the best matching word(s) in the ayah.
+        
+        Args:
+            transcription: Transcribed text (usually 1-3 words)
+            ayah_text: Full ayah text (5-15 words)
+            use_loose: If True, use loose normalization
+            
+        Returns:
+            dict with:
+                - score: Best similarity score (0-1)
+                - method: Which matching method was used
+                - matched_word: The word that matched best
+                - details: Additional debug info
+        """
+        mode = "loose" if use_loose else "strict"
+        trans_norm = self.normalize_arabic(transcription, mode=mode)
+        ayah_norm = self.normalize_arabic(ayah_text, mode=mode)
+        
+        # Split into words
+        trans_words = trans_norm.split()
+        ayah_words = ayah_norm.split()
+        
+        if not trans_words or not ayah_words:
+            return {"score": 0.0, "method": "empty", "matched_word": None, "details": {}}
+        
+        # Method 1: Check if transcription is a SUBSTRING of ayah (high confidence)
+        if trans_norm in ayah_norm:
+            return {
+                "score": 0.85,
+                "method": "substring",
+                "matched_word": trans_norm,
+                "details": {"substring_match": True}
+            }
+        
+        # Method 2: Word-level matching - find best matching word pair
+        best_word_score = 0.0
+        best_trans_word = ""
+        best_ayah_word = ""
+        
+        for t_word in trans_words:
+            for a_word in ayah_words:
+                sim = SequenceMatcher(None, t_word, a_word).ratio()
+                if sim > best_word_score:
+                    best_word_score = sim
+                    best_trans_word = t_word
+                    best_ayah_word = a_word
+        
+        # Method 3: Also try full string comparison (in case of multi-word match)
+        full_score = SequenceMatcher(None, trans_norm, ayah_norm).ratio()
+        
+        # Method 4: Sliding window - check if transcription matches a PORTION of ayah
+        window_score = 0.0
+        window_match = ""
+        trans_len = len(trans_words)
+        if trans_len <= len(ayah_words):
+            for i in range(len(ayah_words) - trans_len + 1):
+                window = " ".join(ayah_words[i:i + trans_len])
+                sim = SequenceMatcher(None, trans_norm, window).ratio()
+                if sim > window_score:
+                    window_score = sim
+                    window_match = window
+        
+        # Choose the best method
+        scores = {
+            "word_match": best_word_score,
+            "full_match": full_score,
+            "window_match": window_score
+        }
+        
+        best_method = max(scores, key=scores.get)
+        best_score = scores[best_method]
+        
+        # Boost score if we have a good word match (this is more reliable)
+        if best_word_score >= 0.7:
+            # Strong word match - boost the overall score
+            best_score = max(best_score, best_word_score * 0.9)
+            best_method = "word_match_boosted"
+        
+        return {
+            "score": best_score,
+            "method": best_method,
+            "matched_word": best_ayah_word if best_method.startswith("word") else window_match,
+            "details": {
+                "word_score": best_word_score,
+                "full_score": full_score,
+                "window_score": window_score,
+                "best_trans_word": best_trans_word,
+                "best_ayah_word": best_ayah_word
+            }
+        }
+    
     async def get_surah_verses(self, surah_number: int) -> List[Dict]:
         """Get verses for a specific surah"""
         return await self._load_surah_from_supabase(surah_number)

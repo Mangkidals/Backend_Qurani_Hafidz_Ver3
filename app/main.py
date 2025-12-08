@@ -1385,9 +1385,18 @@ async def websocket_recite(websocket: WebSocket):
                 continue
                 
             ref_text = v.get("text", "")
-            score = text_aligner.calculate_similarity(transcription, ref_text)
             
-            print(f"  Ayah {ayah_num}: similarity = {score:.2f}")
+            # 🎯 IMPROVED: Use word-level similarity instead of full-text comparison
+            sim_result = text_aligner.calculate_ayah_similarity(transcription, ref_text)
+            score = sim_result["score"]
+            match_method = sim_result["method"]
+            matched_word = sim_result.get("matched_word", "")
+            
+            # Debug output with more info
+            if matched_word:
+                print(f"  Ayah {ayah_num}: similarity = {score:.2f} ({match_method}, matched: '{matched_word}')")
+            else:
+                print(f"  Ayah {ayah_num}: similarity = {score:.2f} ({match_method})")
             
             # Track expected ayah score for tie-breaking
             if ayah_num == expected:
@@ -1911,9 +1920,9 @@ async def websocket_recite(websocket: WebSocket):
                 session["buffer_duration"] = 0.0
                 
                 # 🎙️ Audio quality and Tajweed configuration
-                # ⚡ OPTIMIZED: ALL extra analysis DISABLED by default
-                # Frontend tidak menggunakan data ini, jadi hemat CPU/GPU
-                session["enable_audio_enhancement"] = bool(message.get("enable_audio_enhancement", False))
+                # ⚡ Audio enhancement ENABLED by default (required for low volume audio)
+                # Tajweed/Makharij DISABLED karena frontend tidak pakai
+                session["enable_audio_enhancement"] = bool(message.get("enable_audio_enhancement", True))  # ✅ PENTING untuk normalize volume
                 session["enable_tajweed_analysis"] = bool(message.get("enable_tajweed_analysis", False))  # Frontend tidak pakai
                 session["enable_makharij_analysis"] = bool(message.get("enable_makharij_analysis", False))  # Frontend tidak pakai
                 session["audio_quality_alerts"] = bool(message.get("audio_quality_alerts", False))  # Frontend tidak pakai
