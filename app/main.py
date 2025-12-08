@@ -1412,7 +1412,7 @@ async def websocket_recite(websocket: WebSocket):
             best_score = expected_score
             best_words = expected_words
         
-        max_leap = session.get("max_leap", 3)
+        max_leap = session.get("max_leap", 2)  # ⬇️ Reduced from 3 to 2
         base_leap_conf = session.get("leap_confidence")
         leap_confidence = max(base_leap_conf if base_leap_conf is not None else min_confidence + 0.12, min_confidence + 0.05)
         leap_delta = session.get("leap_delta", 0.08)
@@ -1461,6 +1461,22 @@ async def websocket_recite(websocket: WebSocket):
 
         acc = text_aligner.calculate_accuracy(best_words)
         matched_pct = acc.get("matched", 0.0)
+        
+        # 🛡️ WORD MATCH CHECK: Harus ada minimal 1 word "close" atau "correct" sebelum pindah ayah
+        has_word_match = any(w.get("status") in ["correct", "close"] for w in best_words)
+        
+        if jump > 0 and not has_word_match:
+            # Tidak ada word match, jangan pindah ayah
+            print(f"🛡️ No word match found, staying at expected ayah {expected} (jump={jump} blocked)")
+            if expected_score is not None and expected_score >= 0.20:
+                best_ayah = expected
+                best_score = expected_score
+                best_words = expected_words
+                acc = text_aligner.calculate_accuracy(best_words)
+                matched_pct = acc.get("matched", 0.0)
+            else:
+                consume_buffer(max(1, min(slice_end // 3, int(sample_rate * 0.8))))
+                return
         
         # 🛡️ CONFIRMATION BUFFER: Require multiple detections to prevent false jumps
         confirmation_buffer = session.get("confirmation_buffer", {})
@@ -1883,7 +1899,7 @@ async def websocket_recite(websocket: WebSocket):
                 session["alignment_delta"] = float(message.get("alignment_delta", 0.05))
                 session["leap_margin"] = float(message.get("leap_margin", 0.06))
                 session["success_overlap"] = float(message.get("success_overlap", 0.5))
-                session["max_leap"] = int(message.get("max_leap", 3))
+                session["max_leap"] = int(message.get("max_leap", 2))  # ⬇️ Reduced from 3 to 2
                 session["max_backtrack"] = int(message.get("max_backtrack", 1))
                 session["leap_confidence"] = float(message.get("leap_confidence", session["min_confidence"] + 0.12))
                 session["leap_delta"] = float(message.get("leap_delta", 0.08))
@@ -1894,11 +1910,13 @@ async def websocket_recite(websocket: WebSocket):
                 session["dynamic_min_confidence"] = session["min_confidence"]
                 session["buffer_duration"] = 0.0
                 
-                # 🎙️ NEW: Audio quality and Tajweed configuration
-                session["enable_audio_enhancement"] = bool(message.get("enable_audio_enhancement", True))
-                session["enable_tajweed_analysis"] = bool(message.get("enable_tajweed_analysis", True))
-                session["enable_makharij_analysis"] = bool(message.get("enable_makharij_analysis", True))
-                session["audio_quality_alerts"] = bool(message.get("audio_quality_alerts", True))
+                # 🎙️ Audio quality and Tajweed configuration
+                # ⚡ OPTIMIZED: ALL extra analysis DISABLED by default
+                # Frontend tidak menggunakan data ini, jadi hemat CPU/GPU
+                session["enable_audio_enhancement"] = bool(message.get("enable_audio_enhancement", False))
+                session["enable_tajweed_analysis"] = bool(message.get("enable_tajweed_analysis", False))  # Frontend tidak pakai
+                session["enable_makharij_analysis"] = bool(message.get("enable_makharij_analysis", False))  # Frontend tidak pakai
+                session["audio_quality_alerts"] = bool(message.get("audio_quality_alerts", False))  # Frontend tidak pakai
                 
                 # ⏱️ Initialize trackers (time, page, duration)
                 tarteel_time_trackers[session["session_id"]] = TarteelStyleTimeTracker(session["session_id"])

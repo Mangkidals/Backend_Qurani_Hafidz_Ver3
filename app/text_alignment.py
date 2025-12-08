@@ -320,8 +320,30 @@ class TextAligner:
         trans_norm = self.normalize_arabic(transcribed_word, mode="strict")
         exp_norm = self.normalize_arabic(expected_word, mode="strict")
         
-        # Calculate similarity
-        similarity = self.calculate_similarity(trans_norm, exp_norm)
+        # ⚡ FAST PATH: Exact match check FIRST (skip SequenceMatcher)
+        if trans_norm == exp_norm:
+            return {
+                "word": expected_word,
+                "transcribed": transcribed_word,
+                "similarity": 1.0,
+                "status": "correct",
+                "normalized_match": True
+            }
+        
+        # ⚡ FAST PATH 2: Length-based early rejection
+        len_diff = abs(len(trans_norm) - len(exp_norm))
+        max_len = max(len(trans_norm), len(exp_norm), 1)
+        if len_diff / max_len > 0.6:  # >60% length difference = likely incorrect
+            return {
+                "word": expected_word,
+                "transcribed": transcribed_word,
+                "similarity": 0.3,  # Low similarity estimate
+                "status": "incorrect",
+                "normalized_match": False
+            }
+        
+        # SLOW PATH: Calculate similarity only when needed
+        similarity = SequenceMatcher(None, trans_norm, exp_norm).ratio()
         
         # Determine status based on threshold
         # ⚡ OPTIMIZED: Higher thresholds for better accuracy
@@ -337,7 +359,7 @@ class TextAligner:
             "transcribed": transcribed_word,
             "similarity": similarity,
             "status": status,
-            "normalized_match": trans_norm == exp_norm
+            "normalized_match": False
         }
     
     async def get_verse_words_with_position(self, surah_number: int, ayah_number: int) -> List[Dict]:
