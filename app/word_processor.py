@@ -1,6 +1,8 @@
 """
 Word-by-word transcript processing module
 Memproses transcript per kata dan mengirim feedback real-time
+
+OPTIMIZED: Terima words langsung dari Flutter (tidak fetch dari database)
 """
 
 from typing import List, Dict, Optional
@@ -12,9 +14,33 @@ class WordProcessor:
         self.current_word_index = 0
         self.current_ayah = 1
         self.reference_words = []  # List of words in current ayah
+        self.all_ayah_words = {}  # Cache: {ayah_number: [words]} dari Flutter
+        
+    def set_ayah_words_from_flutter(self, ayah_words_map: Dict[int, List[str]]):
+        """
+        Set words langsung dari Flutter (tidak perlu fetch dari database)
+        
+        Args:
+            ayah_words_map: {1: ["بِسْمِ", "اللَّهِ", ...], 2: [...], ...}
+        """
+        self.all_ayah_words = ayah_words_map
+        print(f"[WordProcessor] Received {len(ayah_words_map)} ayahs from Flutter")
         
     async def load_ayah_words(self, surah_number: int, ayah_number: int):
-        """Load reference words for specific ayah"""
+        """
+        Load reference words for specific ayah
+        OPTIMIZED: Use cached words from Flutter first
+        """
+        # ✅ FAST PATH: Use words from Flutter cache
+        if ayah_number in self.all_ayah_words:
+            self.reference_words = self.all_ayah_words[ayah_number]
+            self.current_ayah = ayah_number
+            self.current_word_index = 0
+            print(f"[WordProcessor] Loaded {len(self.reference_words)} words for ayah {ayah_number} (from Flutter)")
+            return self.reference_words
+        
+        # ⚠️ FALLBACK: Load from text_aligner (legacy - will be slow)
+        print(f"[WordProcessor] WARNING: Ayah {ayah_number} not in Flutter cache, using fallback...")
         verses = await self.aligner.get_surah_verses(surah_number)
         
         if verses and ayah_number <= len(verses):
@@ -23,7 +49,7 @@ class WordProcessor:
             self.current_ayah = ayah_number
             self.current_word_index = 0
             
-            print(f"[WordProcessor] Loaded {len(self.reference_words)} words for ayah {ayah_number}")
+            print(f"[WordProcessor] Loaded {len(self.reference_words)} words for ayah {ayah_number} (FALLBACK)")
             return self.reference_words
         
         return []

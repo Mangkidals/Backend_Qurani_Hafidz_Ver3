@@ -15,7 +15,7 @@ from .vad_service import VADService
 from .supabase_client import SupabaseClient
 from .word_processor import WordProcessor
 from .redis_client import redis_client
-from .core.quran_preloader_fixed import QuranPreloaderFixed
+# QuranPreloaderFixed removed - Flutter sends words directly now
 from .page_tracker import page_tracker, SessionPageTracker
 from .duration_tracker import get_or_create_tracker, remove_tracker, DurationLimitStatus
 
@@ -113,52 +113,29 @@ load_dotenv()
 
 app = FastAPI(title="Qurani Recitation API")
 
-# Initialize Quran Preloader (LAZY LOADING per session)
-quran_preloader = None
-
 @app.on_event("startup")
 async def startup_event():
-    """Initialize services on startup"""
-    global quran_preloader
+    """Initialize services on startup - LIGHTWEIGHT (no Quran cache)"""
     
     print("=" * 60)
-    print("STARTUP: Initializing Services")
+    print("STARTUP: Initializing Services (LIGHTWEIGHT)")
     print("=" * 60)
     
     if redis_client.is_available():
-        # Initialize preloader for lazy loading
-        quran_preloader = QuranPreloaderFixed(redis_client)
-        print("[OK] QuranPreloader initialized (LAZY LOADING per session)")
-        print("     Key format: {session_id}-q (Quran data)")
-        print("     Key format: {session_id}-s (Session metadata)")
+        print("[OK] Redis connected - for session state only")
+        print("     Key format: {session_id}-r (recitation status)")
+        print("     Key format: {session_id}-s (session metadata)")
     else:
         print("[WARN] Redis not available")
     
-    # Load page tracker cache
+    # Load page tracker cache (lightweight - only ayah->page mapping)
     await page_tracker.load_cache()
     print("[OK] PageTracker cache loaded")
     
-    # ✅ PRE-WARM: Load ALL 114 surahs into text_aligner cache (PARALLEL)
-    # This makes ALL user requests INSTANT
-    print("[CACHE] Pre-warming ALL 114 surahs in parallel...")
-    
-    async def warm_surah(surah_id):
-        try:
-            verses = await text_aligner.get_surah_verses(surah_id)
-            return 1 if verses else 0
-        except:
-            return 0
-    
-    # Load in batches of 20 for faster parallel loading
-    cached_count = 0
-    batch_size = 20
-    for i in range(0, 114, batch_size):
-        batch = range(i + 1, min(i + batch_size + 1, 115))
-        results = await asyncio.gather(*[warm_surah(s) for s in batch])
-        cached_count += sum(results)
-        print(f"  [CACHE] {min(i + batch_size, 114)}/114 surahs loaded...")
-    
-    print(f"[OK] {cached_count}/114 surahs cached in memory")
+    # ✅ NO PRE-WARM: Flutter sends expected_words directly
+    # Backend tidak perlu cache Quran data
+    print("[OK] Ready to receive expected_words from Flutter")
+    print("[OK] No Quran cache needed - data comes from Flutter SQLite")
     
     print("=" * 60)
 
@@ -1334,372 +1311,23 @@ async def websocket_recite(websocket: WebSocket):
         else:
             print("⚠️ WordProcessor not initialized for this session")
         
-        # Continue dengan processing ayah-level (untuk backward compatibility)
-        # Tapi tidak perlu kirim progress lagi karena sudah kirim word_feedback
-
-        # Load verses once
-        if not session["verses"]:
-            session["verses"] = await text_aligner.get_surah_verses(session["surah"]) or []
-
-        # 🎯 WINDOWED SEARCH: Search only in window around expected ayah to prevent far jumps
-        max_ayah = len(session["verses"]) if session["verses"] else 999
-        expected = min(session.get("expected_ayah", 1), max_ayah)  # Cap at max ayah
-        window_size = session.get("window_size", 5)
-        min_confidence = session.get("dynamic_min_confidence", session.get("min_confidence", 0.45))
-        if session.get("miss_streak", 0) >= 2:
-            window_size = max(2, window_size - 1)
+        # ============================================================
+        # 🎯 TARTEEL-STYLE: Simple alignment ke current ayah SAJA
+        # ============================================================
+        # WordProcessor sudah handle:
+        # 1. Word-by-word alignment ke current ayah
+        # 2. Auto-advance ke ayah berikutnya jika selesai
+        # 3. Emit word_feedback untuk setiap kata
+        #
+        # TIDAK PERLU:
+        # - Window search
+        # - Ayah detection
+        # - Confidence thresholds
+        # - Leap/backtrack protection
+        # - Confirmation buffer
+        # ============================================================
         
-        # 🔄 DYNAMIC WINDOW: Jika user loncat jauh (>10 ayat), handle secara smart
-        last_ayah = session.get("current_ayah", expected)
-        jump_distance = abs(expected - last_ayah) if last_ayah else 0
-        
-        if jump_distance > 10:
-            # User loncat jauh (sengaja skip banyak ayat)
-            # Option 1: Expand window untuk cover lompatan
-            window_size = min(20, jump_distance + 5)  # Expand up to 20 ayahs
-            print(f"🚀 Far jump detected ({jump_distance} ayahs), expanding window to ±{window_size}")
-            
-            # Option 2: Auto-adjust expected ayah jika confidence tinggi
-            # Akan dihandle setelah deteksi best_ayah
-        
-        # Define search window (Tarteel-style: current + next only, minimal backward)
-        # window_size=1 means: expected and expected+1 (2 ayahs forward-focused)
-        search_start = max(1, expected - max(0, window_size - 1))  # Minimal backward (0 if window=1)
-        search_end = min(len(session["verses"]), expected + window_size)
-        
-        print(f"🔍 Searching for ayah in window [{search_start} - {search_end}], expected: {expected}")
-        
-        # Find best matching ayah WITHIN THE WINDOW
-        best_score = -1.0
-        best_ayah = expected  # Default to expected if no good match
-        best_words = []
-        best_ref = ""
-        expected_score = None
-        expected_words = []
-        
-        for v in session["verses"]:
-            ayah_num = int(v.get("number", 0))
-            
-            # 🔒 SKIP ayahs outside the search window
-            if ayah_num < search_start or ayah_num > search_end:
-                continue
-                
-            ref_text = v.get("text", "")
-            
-            # 🎯 IMPROVED: Use word-level similarity instead of full-text comparison
-            sim_result = text_aligner.calculate_ayah_similarity(transcription, ref_text)
-            score = sim_result["score"]
-            match_method = sim_result["method"]
-            matched_word = sim_result.get("matched_word", "")
-            
-            # Debug output with more info
-            if matched_word:
-                print(f"  Ayah {ayah_num}: similarity = {score:.2f} ({match_method}, matched: '{matched_word}')")
-            else:
-                print(f"  Ayah {ayah_num}: similarity = {score:.2f} ({match_method})")
-            
-            # Track expected ayah score for tie-breaking
-            if ayah_num == expected:
-                expected_score = score
-                expected_words = text_aligner.align_words(transcription, ref_text)["words"]
-            
-            if score > best_score:
-                best_score = score
-                best_ayah = ayah_num
-                best_ref = ref_text
-                best_words = text_aligner.align_words(transcription, ref_text)["words"]
-        
-        # 🤝 TIE-BREAK: Prefer expected ayah when scores are close
-        tie_margin = session.get("tie_margin", 0.07)  # 7% default margin
-        if (
-            best_ayah != expected and
-            expected_score is not None and
-            (best_score - expected_score) <= tie_margin
-        ):
-            print(f"🤝 Tie-break applied: preferring expected ayah {expected} (best={best_score:.2f}, expected={expected_score:.2f}, Δ={(best_score - expected_score):.2f})")
-            best_ayah = expected
-            best_score = expected_score
-            best_words = expected_words
-        
-        max_leap = session.get("max_leap", 2)  # ⬇️ Reduced from 3 to 2
-        base_leap_conf = session.get("leap_confidence")
-        leap_confidence = max(base_leap_conf if base_leap_conf is not None else min_confidence + 0.12, min_confidence + 0.05)
-        leap_delta = session.get("leap_delta", 0.08)
-        max_backtrack = session.get("max_backtrack", 1)
-        base_back_conf = session.get("backtrack_confidence")
-        backtrack_confidence = max(base_back_conf if base_back_conf is not None else min_confidence + 0.1, min_confidence + 0.05)
-
-        jump = abs(best_ayah - expected)
-
-        if best_ayah > expected and jump > max_leap:
-            score_gap = best_score - (expected_score or 0.0)
-            if best_score < leap_confidence or score_gap < leap_delta:
-                print(
-                    f"⏹️ Jump {jump} ayahs ignored (score={best_score:.2f}, gap={score_gap:.2f}, expected={expected_score or 0.0:.2f})"
-                )
-                session.setdefault("rejection_log", []).append({**diagnostics, "rejected_reason": "leap_blocked", "score": best_score, "gap": score_gap, "target": best_ayah})
-                session["rejection_log"] = session["rejection_log"][-10:]
-                consume_buffer(max(1, min(slice_end // 3, int(sample_rate * 0.8))))
-                return
-
-        if best_ayah < expected - max_backtrack:
-            if best_score < backtrack_confidence:
-                print(
-                    f"⏹️ Backtrack to ayah {best_ayah} ignored (score={best_score:.2f}, needed ≥{backtrack_confidence:.2f})"
-                )
-                session.setdefault("rejection_log", []).append({**diagnostics, "rejected_reason": "backtrack_blocked", "score": best_score, "target": best_ayah})
-                session["rejection_log"] = session["rejection_log"][-10:]
-                consume_buffer(max(1, min(slice_end // 3, int(sample_rate * 0.8))))
-                return
-
-        # ⚠️ CONFIDENCE CHECK with FALLBACK
-        strong_confidence = best_score >= (min_confidence + 0.08)
-        moderate_confidence = best_score >= min_confidence
-
-        if not moderate_confidence:
-            if best_score >= 0.30:
-                print(f"⚠️ Low confidence ({best_score:.2f}), but accepting (fallback mode)")
-            else:
-                session.setdefault("rejection_log", []).append({**diagnostics, "rejected_reason": "low_similarity", "score": best_score})
-                session["rejection_log"] = session["rejection_log"][-10:]
-                print(f"❌ Very low confidence ({best_score:.2f}), ignoring transcription")
-                consume_buffer(max(1, min(slice_end // 2, int(sample_rate * 1.2))))
-                return
-        else:
-            print(f"✅ Best match: Ayah {best_ayah} with score {best_score:.2f}")
-
-        acc = text_aligner.calculate_accuracy(best_words)
-        matched_pct = acc.get("matched", 0.0)
-        
-        # 🛡️ WORD MATCH CHECK: Harus ada minimal 1 word "close" atau "correct" sebelum pindah ayah
-        has_word_match = any(w.get("status") in ["correct", "close"] for w in best_words)
-        
-        if jump > 0 and not has_word_match:
-            # Tidak ada word match, jangan pindah ayah
-            print(f"🛡️ No word match found, staying at expected ayah {expected} (jump={jump} blocked)")
-            if expected_score is not None and expected_score >= 0.20:
-                best_ayah = expected
-                best_score = expected_score
-                best_words = expected_words
-                acc = text_aligner.calculate_accuracy(best_words)
-                matched_pct = acc.get("matched", 0.0)
-            else:
-                consume_buffer(max(1, min(slice_end // 3, int(sample_rate * 0.8))))
-                return
-        
-        # 🛡️ CONFIRMATION BUFFER: Require multiple detections to prevent false jumps
-        confirmation_buffer = session.get("confirmation_buffer", {})
-        confirmation_threshold = session.get("confirmation_threshold", 1)  # ⚡ Default 1 for instant
-        
-        # Increment confirmation count for detected ayah
-        if best_ayah not in confirmation_buffer:
-            confirmation_buffer[best_ayah] = 0
-        confirmation_buffer[best_ayah] += 1
-        
-        # Reset other ayahs in buffer (user moved on)
-        for ayah in list(confirmation_buffer.keys()):
-            if ayah != best_ayah:
-                confirmation_buffer[ayah] = max(0, confirmation_buffer[ayah] - 1)
-                if confirmation_buffer[ayah] == 0:
-                    del confirmation_buffer[ayah]
-        
-        session["confirmation_buffer"] = confirmation_buffer
-        
-        # 🔒 ONLY UPDATE if confirmed OR if it's the expected ayah
-        is_expected = best_ayah == expected
-        fallback_flag = not moderate_confidence
-        leap_margin = session.get("leap_margin", 0.06)
-
-        required_count = confirmation_threshold
-        if is_expected:
-            required_count = max(1, confirmation_threshold - 1)
-        if jump > 1 and not strong_confidence:
-            required_count += 1
-        if best_ayah != expected and (strong_confidence or (expected_score is not None and (best_score - expected_score) >= leap_margin)):
-            required_count = 1
-
-        is_confirmed = confirmation_buffer[best_ayah] >= required_count or (best_ayah != expected and strong_confidence)
-
-        if not (is_confirmed or is_expected):
-            pending_latest = session.setdefault("pending_cooldown", {})
-            pending_latest[best_ayah] = time.time()
-            session["pending_cooldown"] = pending_latest
-            print(f"⏳ Ayah {best_ayah} pending confirmation ({confirmation_buffer[best_ayah]}/{required_count})")
-            consume_buffer(max(1, min(slice_end // 4, int(sample_rate * 0.6))))
-            return
-        
-        pending = session.get("alignment_pending")
-        patience = session.get("alignment_patience", 3)
-        delta = session.get("alignment_delta", 0.05)
-
-        pending_latest = session.get("pending_cooldown", {})
-        cooldown_wait = session.get("cooldown_window", 1.8)
-
-        allow_emit = True
-        if best_ayah != expected:
-            session["alignment_pending"] = None
-        else:
-            if pending and pending.get("ayah") == best_ayah:
-                improvement = best_score - pending.get("best_score", 0.0)
-                if improvement < delta and pending.get("count", 1) < patience and best_score < (min_confidence + delta):
-                    pending["count"] = pending.get("count", 1) + 1
-                    pending["best_score"] = max(pending.get("best_score", 0.0), best_score)
-                    session["alignment_pending"] = pending
-                    print(f"⏳ Alignment pending for ayah {best_ayah} (Δ={improvement:.3f}, {pending['count']}/{patience})")
-                    consume_buffer(max(1, min(slice_end // 4, required_samples // 2)))
-                    return
-                pending["best_score"] = max(pending.get("best_score", 0.0), best_score)
-                session["alignment_pending"] = pending
-            else:
-                session["alignment_pending"] = {"ayah": best_ayah, "best_score": best_score, "count": 1}
-                if best_score < (min_confidence + delta):
-                    print(f"⏳ Alignment warm-up for ayah {best_ayah} (score {best_score:.2f})")
-                    consume_buffer(max(1, min(slice_end // 4, required_samples // 2)))
-                    allow_emit = False
-        if allow_emit:
-            last_time = pending_latest.get(best_ayah)
-            now = time.time()
-            if last_time is not None and (now - last_time) < cooldown_wait:
-                wait_left = max(0.0, cooldown_wait - (now - last_time))
-                print(f"⏳ Cooldown: holding ayah {best_ayah} for {wait_left:.1f}s grace window")
-                consume_buffer(max(1, min(slice_end // 4, required_samples // 2)))
-                return
-
-        print(f"✅ Ayah {best_ayah} CONFIRMED (count: {confirmation_buffer[best_ayah]})")
-        
-        # 🚨 STUCK DETECTION: Jika terus detect ayat yang sama padahal expected berbeda
-        if best_ayah != expected:
-            if session.get("last_detected_ayah") == best_ayah:
-                session["stuck_count"] = session.get("stuck_count", 0) + 1
-                print(f"⚠️ Stuck detection: Same ayah {best_ayah} detected {session['stuck_count']} times (expected: {expected})")
-                
-                if session["stuck_count"] >= session.get("stuck_threshold", 5):
-                    max_ayah_stuck = len(session.get("verses", [])) or 999
-                    new_expected = min(best_ayah + 1, max_ayah_stuck)
-                    print(f"🔄 STUCK! Resetting expected_ayah to {new_expected}")
-                    session["expected_ayah"] = new_expected
-                    session["stuck_count"] = 0
-            else:
-                session["stuck_count"] = 0
-        else:
-            session["stuck_count"] = 0
-        
-        session["last_detected_ayah"] = best_ayah
-
-        # Live update: Only assign GREEN during progress. Never assign RED here.
-        # If confidence is insufficient, keep it white and wait for better audio or stop.
-        if best_ayah not in session.get("verse_status", {}):
-            if matched_pct >= 60.0:
-                session["verse_status"][best_ayah] = "matched"
-
-        # NOTE: This is for AYAH DETECTION (similarity-based), NOT word-by-word progress
-        # For actual position, use word_proc.current_ayah instead
-        session["detected_ayah"] = best_ayah  # Renamed to avoid confusion
-        session["current_ayah"] = best_ayah  # Keep for backward compat, but prefer word_proc
-        session["last_alignment"] = best_words
-        session["alignment_history"] = (session.get("alignment_history", []) + [{"ayah": best_ayah, "score": best_score}])[-5:]
-        if best_ayah == expected:
-            session["alignment_pending"] = {"ayah": best_ayah, "best_score": best_score, "count": session.get("alignment_patience", 3)}
-        else:
-            session["alignment_pending"] = None
-
-        # 🎯 TARTIB EVALUATION: Evaluate sequence order (always allow skips forward)
-        tartib_result = evaluate_tartib(best_ayah, allow_skip=True)
-        
-        # 📖 NEW: Tajweed Analysis (if enabled)
-        tajweed_result = None
-        makharij_result = None
-        if session.get("enable_tajweed_analysis", True):
-            if TAJWEED_AVAILABLE and tajweed_analyzer:
-                try:
-                    tajweed_result = tajweed_analyzer.analyze_tajweed(
-                        enhanced_audio if AUDIO_QUALITY_AVAILABLE else audio_chunk,
-                        transcription,
-                        best_ref,
-                        sample_rate
-                    )
-                    print(f"📖 Tajweed score: {tajweed_result.get('overall_tajweed_score', 0):.1f}/100")
-                except Exception as e:
-                    print(f"⚠️ Tajweed analysis failed: {e}")
-            
-            if TAJWEED_AVAILABLE and makharij_analyzer:
-                try:
-                    makharij_result = makharij_analyzer.analyze_makharij(
-                        enhanced_audio if AUDIO_QUALITY_AVAILABLE else audio_chunk,
-                        transcription,
-                        sample_rate
-                    )
-                    print(f"🗣️ Makharij accuracy: {makharij_result.get('accuracy_percentage', 0):.1f}%")
-                except Exception as e:
-                    print(f"⚠️ Makharij analysis failed: {e}")
-
-        progress_payload = {
-            "type": "progress",
-            "surah": session.get("surah", 1),  # ✅ Kirim surah untuk key composite
-            "ayah": best_ayah,
-            "words": best_words,
-            "transcription": transcription,
-            "expected_ayah": tartib_result["expected_ayah"],
-            # NOTE: verse_status_map dan tartib_status DIHAPUS
-            # Karena menyebabkan ayah ter-highlight padahal tidak perlu
-            # Frontend hanya perlu word-level highlighting
-        }
-        
-        # Add Tajweed results if available (convert numpy types to Python native)
-        if tajweed_result:
-            progress_payload["tajweed"] = {
-                k: float(v) if hasattr(v, 'item') else v
-                for k, v in tajweed_result.items()
-            }
-        if makharij_result:
-            progress_payload["makharij"] = {
-                k: float(v) if hasattr(v, 'item') else v
-                for k, v in makharij_result.items()
-            }
-        if audio_quality_result:
-            progress_payload["audio_quality"] = {
-                "snr_db": float(audio_quality_result["snr_db"]),
-                "volume_db": float(audio_quality_result["volume_db"]),
-                "clarity_score": float(audio_quality_result["clarity_score"]),
-                "optimal": bool(audio_quality_result["optimal_for_recognition"])
-            }
-
-        queue = session.setdefault("pending_queue", [])
-        now = time.time()
-        processing_delay = session.get("processing_delay", 0.0)
-        cooldown_map = session.setdefault("pending_cooldown", {})
-        cooldown_map[best_ayah] = now
-
-        existing_entry = None
-        for item in queue:
-            if item.get("ayah") == best_ayah:
-                existing_entry = item
-                break
-
-        if existing_entry:
-            existing_entry.update({
-                "payload": progress_payload,
-                "last_update": now,
-                "delay_until": now + processing_delay,
-            })
-        else:
-            if queue and queue[-1].get("ayah") != best_ayah:
-                print(f"🧺 Queuing ayah {best_ayah} while previous ayahs await emission")
-            queue.append({
-                "ayah": best_ayah,
-                "payload": progress_payload,
-                "timestamp": now,
-                "last_update": now,
-                "delay_until": now + processing_delay,
-            })
-            limit = session.get("pending_queue_limit", 6)
-            if len(queue) > limit:
-                dropped = queue.pop(0)
-                session.setdefault("pending_cooldown", {}).pop(dropped.get("ayah"), None)
-                print(f"⚖️ Dropping oldest pending ayah {dropped.get('ayah')} to keep queue ≤ {limit}")
-
-        session["pending_queue"] = queue
-
+        # Consume buffer setelah processing
         overlap_keep = int(sample_rate * session.get("success_overlap", 0.5))
         overlap_keep = min(overlap_keep, slice_end // 2)
         consume_buffer(max(1, slice_end - overlap_keep))
@@ -1785,10 +1413,15 @@ async def websocket_recite(websocket: WebSocket):
                 # Store rate limit info in session for later use
                 session["rate_limit"] = rate_limit_info
                 
-                # ✅ OPTIMIZED: Load Quran data in BACKGROUND (non-blocking)
-                # text_aligner.cache sudah di-warm saat startup, jadi ini untuk Redis saja
-                asyncio.create_task(load_quran_for_session(session["session_id"], session["surah"]))
-                print(f"[QURAN] Loading surah {session['surah']} in background...")
+                # ✅ OPTIMIZED: Get expected_words from Flutter (no database fetch!)
+                # Flutter sends: {"ayah_words": {1: ["word1", "word2"], 2: [...]}}
+                session["ayah_words"] = message.get("ayah_words", {})
+                if session["ayah_words"]:
+                    # Convert string keys to int keys
+                    session["ayah_words"] = {int(k): v for k, v in session["ayah_words"].items()}
+                    print(f"[OPTIMIZED] Received {len(session['ayah_words'])} ayahs from Flutter (no DB fetch!)")
+                else:
+                    print(f"[FALLBACK] No ayah_words from Flutter, will use legacy fetch")
                 
                 # ✅ CHECK: Apakah ada session sebelumnya untuk user+surah ini?
                 # Jika ada, RESTORE dari -r (recitation status) - TIDAK RESET
@@ -1866,8 +1499,13 @@ async def websocket_recite(websocket: WebSocket):
                 print(f"[SESSION] {session['session_id']} initialized - mode: {session['mode']}, location: {session['location']}")
                 
                 # 📝 Initialize word processor for per-word processing
-                # ✅ Load from current_ayah (bukan selalu 1) untuk resume session
+                # ✅ OPTIMIZED: Use ayah_words from Flutter (no DB fetch!)
                 word_proc = WordProcessor(text_aligner)
+                
+                # Set words from Flutter if available
+                if session.get("ayah_words"):
+                    word_proc.set_ayah_words_from_flutter(session["ayah_words"])
+                
                 start_ayah = session["current_ayah"]
                 start_word = session["current_word"] - 1  # 0-indexed
                 await word_proc.load_ayah_words(session["surah"], start_ayah)
@@ -2338,13 +1976,16 @@ async def websocket_recite(websocket: WebSocket):
                 session["user_uuid"] = saved_data.get("user_uuid")
                 session["status"] = "active"
                 
-                # ✅ OPTIMIZED: Load verses from memory cache (pre-warmed on startup)
-                session["verses"] = await text_aligner.get_surah_verses(session["surah"]) or []
-                # Redis loading in background
-                asyncio.create_task(load_quran_for_session(session["session_id"], session["surah"]))
+                # ✅ OPTIMIZED: Get ayah_words from Flutter (no database fetch!)
+                session["ayah_words"] = message.get("ayah_words", {})
+                if session["ayah_words"]:
+                    session["ayah_words"] = {int(k): v for k, v in session["ayah_words"].items()}
+                    print(f"[CONTINUE] Received {len(session['ayah_words'])} ayahs from Flutter")
                 
                 # Initialize word processor at correct position
                 word_proc = WordProcessor(text_aligner)
+                if session.get("ayah_words"):
+                    word_proc.set_ayah_words_from_flutter(session["ayah_words"])
                 await word_proc.load_ayah_words(session["surah"], session["current_ayah"])
                 word_processor_instances[session["session_id"]] = word_proc
                 
