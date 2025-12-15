@@ -426,27 +426,19 @@ class TextAligner:
                 "normalized_match": True
             }
         
-        # ⚡ FAST PATH 2: Length-based early rejection
-        len_diff = abs(len(trans_norm) - len(exp_norm))
-        max_len = max(len(trans_norm), len(exp_norm), 1)
-        if len_diff / max_len > 0.6:  # >60% length difference = likely incorrect
-            return {
-                "word": expected_word,
-                "transcribed": transcribed_word,
-                "similarity": 0.3,  # Low similarity estimate
-                "status": "incorrect",
-                "normalized_match": False
-            }
+        # ⚡ REMOVED: Length-based early rejection was causing hardcoded 0.3 similarity
+        # Always calculate real similarity now for accurate feedback
         
         # SLOW PATH: Calculate similarity only when needed
         similarity = SequenceMatcher(None, trans_norm, exp_norm).ratio()
         
         # Determine status based on threshold
-        # ⚡ OPTIMIZED: Higher thresholds for better accuracy
-        if similarity >= 0.70:  # ⬆️ From 0.65
+        # 🎯 TARTEEL-STYLE: More tolerant thresholds
+        # Whisper isn't perfect for Arabic, so we accept more variation
+        if similarity >= 0.55:  # ⬇️ From 0.70 - More tolerant for "correct"
             status = "correct"
-        elif similarity >= 0.45:  # ⬆️ From 0.35
-            status = "close"  # Hampir benar, tetap advance
+        elif similarity >= 0.30:  # ⬇️ From 0.45 - "close" easier to achieve (still GREEN)
+            status = "close"  # Hampir benar, tetap advance, warna hijau
         else:
             status = "incorrect"
         
