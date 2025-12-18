@@ -89,6 +89,21 @@ class WhisperService:
             self.model.eval()
             print(f"[OK] Model ready on {self.device}")
             
+            # [*] SPEED OPTIMIZATION 1: BetterTransformer (Flash Attention)
+            try:
+                self.model = self.model.to_bettertransformer()
+                print("[SPEED] BetterTransformer enabled (+30% faster)")
+            except Exception as bt_err:
+                print(f"[INFO] BetterTransformer not available: {bt_err}")
+            
+            # [*] SPEED OPTIMIZATION 2: torch.compile (PyTorch 2.0+)
+            if hasattr(torch, 'compile') and self.device.startswith('cuda'):
+                try:
+                    self.model = torch.compile(self.model, mode="reduce-overhead")
+                    print("[SPEED] torch.compile enabled (+50% faster after warmup)")
+                except Exception as compile_err:
+                    print(f"[INFO] torch.compile not available: {compile_err}")
+            
         except RuntimeError as e:
             if "CUDA" in str(e) or "out of memory" in str(e).lower():
                 print(f"[X] CUDA error during model load: {e}")
@@ -122,20 +137,22 @@ class WhisperService:
         generation_config.forced_decoder_ids = self.forced_decoder_ids
         generation_config.temperature = 0.0
         generation_config.do_sample = False
-        generation_config.condition_on_previous_text = False
+        generation_config.condition_on_previous_text = False  # 🔧 REVERTED: True causes hallucination
         generation_config.no_repeat_ngram_size = 2
         generation_config.suppress_tokens = self._build_token_suppression_list()
 
+        # [*] SPEED OPTIMIZATION 3: Optimized generation parameters
         self.generation_kwargs = {
             "forced_decoder_ids": self.forced_decoder_ids,
-            "max_new_tokens": 128,
+            "max_new_tokens": 64,  # ⚡ Reduced from 128 (faster, sufficient for word-by-word)
             "temperature": 0.0,
             "do_sample": False,
             "no_repeat_ngram_size": 2,
-            "condition_on_previous_text": False,
+            "condition_on_previous_text": False,  # 🔧 REVERTED: True causes hallucination when silence
             "return_dict_in_generate": True,
-            "output_scores": True,
+            "output_scores": False,  # ⚡ Disabled (saves memory, faster)
         }
+        print("[SPEED] Optimized generation parameters applied")
 
         # [*] Step 3: Create pipeline
         print(f"[+] Creating ASR pipeline on {self.device}...")

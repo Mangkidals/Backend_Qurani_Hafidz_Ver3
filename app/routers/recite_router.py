@@ -485,9 +485,10 @@ class ReciteWebSocketHandler:
                 word_idx = word_result["word_index"]
                 similarity = word_result.get("similarity", 0.0)
                 
-                MIN_SIMILARITY_THRESHOLD = 0.30
-                if similarity < MIN_SIMILARITY_THRESHOLD and word_status == "mismatched":
-                    continue
+                # 🔧 REMOVED: Old filter that skipped mismatched words
+                # This was preventing red color from appearing in frontend
+                # Now ALL statuses are sent (matched=green, close=green, mismatched=red)
+
                 
                 # Save to Redis
                 update_word_status(
@@ -528,20 +529,37 @@ class ReciteWebSocketHandler:
             
             # Check ayah completion
             if word_results and word_results[-1]["is_complete"]:
-                next_ayah = self.word_processor.current_ayah + 1
                 completed_ayah = self.word_processor.current_ayah
-                await self.word_processor.load_ayah_words(self.session["surah"], next_ayah)
+                next_ayah = completed_ayah + 1
+                total_ayahs = len(self.session.get("verses", []))
                 
-                self.session["location"] = f"{self.session['surah']}:{next_ayah}:1"
-                self.session["current_ayah"] = next_ayah
-                self.session["current_word"] = 1
-                
-                await self.websocket.send_json({
-                    "type": "ayah_complete",
-                    "surah": self.session["surah"],
-                    "ayah": completed_ayah,
-                    "next_ayah": next_ayah
-                })
+                # 🔧 FIX: Check if next ayah exists before loading
+                if total_ayahs > 0 and next_ayah > total_ayahs:
+                    # Surah is complete!
+                    print(f"✅ Surah {self.session['surah']} completed! (Ayah {completed_ayah}/{total_ayahs})")
+                    
+                    await self.websocket.send_json({
+                        "type": "surah_complete",
+                        "surah": self.session["surah"],
+                        "total_ayahs": total_ayahs,
+                        "ayah": completed_ayah,
+                        "message": f"Surah {self.session['surah']} completed!"
+                    })
+                else:
+                    # Load next ayah
+                    await self.word_processor.load_ayah_words(self.session["surah"], next_ayah)
+                    
+                    self.session["location"] = f"{self.session['surah']}:{next_ayah}:1"
+                    self.session["current_ayah"] = next_ayah
+                    self.session["current_word"] = 1
+                    
+                    await self.websocket.send_json({
+                        "type": "ayah_complete",
+                        "surah": self.session["surah"],
+                        "ayah": completed_ayah,
+                        "next_ayah": next_ayah
+                    })
+
         
         # Consume buffer
         overlap_keep = int(self.sample_rate * self.session.get("success_overlap", 0.5))

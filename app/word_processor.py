@@ -16,6 +16,12 @@ class WordProcessor:
         self.reference_words = []  # List of words in current ayah
         self.all_ayah_words = {}  # Cache: {ayah_number: [words]} dari Flutter
         
+        # 🎯 TARTEEL-STYLE: Context tracking for better accuracy
+        self.previous_words = []  # Last N successfully transcribed words
+        self.context_size = 3  # Remember last 3 words for context
+        self.look_ahead_count = 2  # Look ahead 2 words if current doesn't match
+
+        
     def set_ayah_words_from_flutter(self, ayah_words_map: Dict[int, List[str]]):
         """
         Set words langsung dari Flutter (tidak perlu fetch dari database)
@@ -58,6 +64,10 @@ class WordProcessor:
         """
         Process single transcribed word and match with current expected word
         
+        🎯 TARTEEL-STYLE: Uses look-ahead matching to avoid jumping
+        - If current word doesn't match, check next 2 words
+        - This helps when Whisper slightly mishears
+        
         Returns:
             {
                 "word_index": 0,
@@ -75,13 +85,47 @@ class WordProcessor:
                 "transcribed_word": transcribed_word,
                 "status": "overflow",  # Sudah melewati jumlah kata dalam ayah
                 "similarity": 0.0,
-                "is_complete": True
+                "is_complete": True,
+                "ayah": self.current_ayah,  # 🔧 FIX: Include ayah to prevent KeyError
+                "total_words": len(self.reference_words),
+                "skipped_words": 0
             }
+
         
         expected_word = self.reference_words[self.current_word_index]
         
-        # Calculate similarity using aligner
+        # Calculate similarity using aligner for current expected word
         result = self.aligner.align_single_word(transcribed_word, expected_word)
+        best_similarity = result["similarity"]
+        best_match_index = self.current_word_index
+        best_result = result
+        
+        # 🎯 TARTEEL-STYLE LOOK-AHEAD: If current word doesn't match well,
+        # check if transcription matches any of the NEXT few expected words
+        # This prevents "jumping" when a word is skipped or misheard
+        # 
+        # 🔧 CONSERVATIVE: Only skip if look-ahead is SIGNIFICANTLY better
+        # to avoid false skips when transcription is just noise
+        if best_similarity < 0.45:  # Lower threshold to trigger look-ahead
+            for ahead in range(1, self.look_ahead_count + 1):
+                look_index = self.current_word_index + ahead
+                if look_index < len(self.reference_words):
+                    look_word = self.reference_words[look_index]
+                    look_result = self.aligner.align_single_word(transcribed_word, look_word)
+                    
+                    # 🔧 FIX: Only use look-ahead if:
+                    # 1. Similarity is SIGNIFICANTLY better (>0.15 improvement)
+                    # 2. AND look-ahead similarity is at least 0.50 (decent match)
+                    improvement = look_result["similarity"] - best_similarity
+                    if improvement > 0.15 and look_result["similarity"] >= 0.50:
+                        best_similarity = look_result["similarity"]
+                        best_match_index = look_index
+                        best_result = look_result
+                        print(f"[WordProcessor] 🔍 Look-ahead: Better match at index {look_index} ({look_result['similarity']:.2f}, +{improvement:.2f})")
+
+        
+        # Use the best match found
+        matched_word = self.reference_words[best_match_index]
         
         # Map status
         status_map = {
@@ -89,23 +133,32 @@ class WordProcessor:
             "close": "close",
             "incorrect": "mismatched"
         }
-        status = status_map.get(result["status"], "mismatched")
+        status = status_map.get(best_result["status"], "mismatched")
         
         response = {
-            "word_index": self.current_word_index,
-            "expected_word": expected_word,
+            "word_index": best_match_index,  # Report the actual matched index
+            "expected_word": matched_word,
             "transcribed_word": transcribed_word,
-            "status": status,
-            "similarity": result["similarity"],
-            "is_complete": (self.current_word_index + 1) >= len(self.reference_words),
+            "status": status,  # matched=green, close=green, mismatched=red
+            "similarity": best_result["similarity"],
+            "is_complete": (best_match_index + 1) >= len(self.reference_words),
             "ayah": self.current_ayah,
-            "total_words": len(self.reference_words)
+            "total_words": len(self.reference_words),
+            "skipped_words": best_match_index - self.current_word_index
         }
         
-        # Advance jika matched atau close
+        # 🎯 TARTEEL-STYLE: Track context for matched/close words
         if status in ["matched", "close"]:
-            self.current_word_index += 1
-            print(f"[WordProcessor] Word {self.current_word_index}/{len(self.reference_words)} - {status}")
+            self.previous_words.append(matched_word)
+            if len(self.previous_words) > self.context_size:
+                self.previous_words = self.previous_words[-self.context_size:]
+        
+        # 🎯 TARTEEL-STYLE: ALWAYS advance (auto-advance)
+        # Color still applies: red for mismatched, green for matched/close
+        self.current_word_index = best_match_index + 1
+        
+        color = "🟢" if status in ["matched", "close"] else "🔴"
+        print(f"[WordProcessor] {color} Word {self.current_word_index}/{len(self.reference_words)} - {status}")
         
         return response
     
@@ -135,15 +188,31 @@ class WordProcessor:
             "ayah": self.current_ayah,
             "word_index": self.current_word_index,
             "total_words": len(self.reference_words),
-            "progress_percent": (self.current_word_index / len(self.reference_words) * 100) if self.reference_words else 0
+            "progress_percent": (self.current_word_index / len(self.reference_words) * 100) if self.reference_words else 0,
+            "context": self.previous_words  # 🎯 Include context for debugging
         }
     
     def reset_ayah(self):
         """Reset untuk ayah baru"""
         self.current_word_index = 0
         self.reference_words = []
+        # 🎯 TARTEEL-STYLE: Keep context across ayahs for continuity
+        # Only reset if starting a completely new session
+    
+    def reset_session(self):
+        """Reset for new session - clears all context"""
+        self.current_word_index = 0
+        self.current_ayah = 1
+        self.reference_words = []
+        self.previous_words = []  # 🎯 Clear context for new session
+        self.all_ayah_words = {}
     
     def skip_to_next_ayah(self):
         """Skip ke ayah selanjutnya"""
         self.current_ayah += 1
         self.reset_ayah()
+    
+    def get_context(self) -> str:
+        """Get previous words as context string (for Whisper prompting)"""
+        return " ".join(self.previous_words) if self.previous_words else ""
+
