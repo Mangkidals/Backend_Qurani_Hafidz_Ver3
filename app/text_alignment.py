@@ -264,8 +264,9 @@ class TextAligner:
         
         🔧 OPTIMIZED: More tolerant thresholds for faster word advancement
         """
-        trans_norm = self.normalize_arabic(transcribed_word, mode="strict")
-        exp_norm = self.normalize_arabic(expected_word, mode="strict")
+        # Use LOOSE normalization for better Whisper tolerance
+        trans_norm = self.normalize_arabic(transcribed_word, mode="loose")
+        exp_norm = self.normalize_arabic(expected_word, mode="loose")
         
         # ⚡ FAST PATH: Exact match
         if trans_norm == exp_norm:
@@ -291,16 +292,8 @@ class TextAligner:
         # Calculate similarity
         similarity = SequenceMatcher(None, trans_norm, exp_norm).ratio()
         
-        # Try loose normalization if strict is too low
-        if similarity < 0.20:
-            trans_loose = self.normalize_arabic(transcribed_word, mode="loose")
-            exp_loose = self.normalize_arabic(expected_word, mode="loose")
-            loose_similarity = SequenceMatcher(None, trans_loose, exp_loose).ratio()
-            if loose_similarity > similarity:
-                similarity = loose_similarity
-        
-        # 🎯 TOLERANT THRESHOLDS for Whisper Arabic
-        # Whisper Arabic is imprecise, so we use lower thresholds
+        # 🎯 BALANCED THRESHOLDS
+        # More tolerant to allow word advancement, but not too low
         if similarity >= 0.18:
             status = "correct"
         elif similarity >= 0.08:
@@ -315,6 +308,7 @@ class TextAligner:
             "status": status,
             "normalized_match": False
         }
+
     
     async def get_verse_words_with_position(self, surah_number: int, ayah_number: int) -> List[Dict]:
         """Get words for specific verse WITH position info"""

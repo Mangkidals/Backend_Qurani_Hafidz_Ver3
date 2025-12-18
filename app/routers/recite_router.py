@@ -106,6 +106,7 @@ class ReciteWebSocketHandler:
         # 🔧 OPTIMIZED: Reduced chunk duration for faster response
         self.chunk_duration = 0.5  # Was 0.8 - now faster
         self.required_samples = int(self.sample_rate * self.chunk_duration)
+
     
     def _init_session(self) -> dict:
         """Initialize default session state"""
@@ -434,9 +435,10 @@ class ReciteWebSocketHandler:
         self.session["min_confidence"] = float(message.get("min_confidence", 0.55))
         self.session["confirmation_threshold"] = int(message.get("confirmation_threshold", 1))
         self.session["processing_delay"] = float(message.get("processing_delay", 0.0))
-        self.session["queue_min_duration"] = float(message.get("queue_min_duration", 0.3))
-        self.session["max_buffer_duration"] = float(message.get("max_buffer_duration", 2.0))
-        self.session["max_chunk_duration"] = float(message.get("max_chunk_duration", 1.5))
+        self.session["queue_min_duration"] = float(message.get("queue_min_duration", 1.0))  # 🔧 INCREASED from 0.3
+        self.session["max_buffer_duration"] = float(message.get("max_buffer_duration", 3.0))  # 🔧 INCREASED from 2.0
+        self.session["max_chunk_duration"] = float(message.get("max_chunk_duration", 2.5))  # 🔧 INCREASED from 1.5
+
         self.session["hold_duration"] = float(message.get("hold_duration", 1.0))
         self.session["enable_audio_enhancement"] = bool(message.get("enable_audio_enhancement", True))
     
