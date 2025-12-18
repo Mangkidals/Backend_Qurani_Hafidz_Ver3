@@ -156,22 +156,29 @@ async def websocket_recite(websocket: WebSocket):
     Main recitation WebSocket endpoint
     Uses modular ReciteWebSocketHandler
     """
-    handler = ReciteWebSocketHandler(
-        websocket=websocket,
-        whisper_service=whisper_service,
-        text_aligner=text_aligner,
-        vad_service=vad_service,
-        supabase_client=supabase_client,
-        word_processor_class=WordProcessor,
-        page_tracker=page_tracker,
-        redis_client=redis_client,
-        audio_quality_analyzer=audio_quality_analyzer,
-        audio_enhancer=audio_enhancer,
-        tajweed_analyzer=tajweed_analyzer,
-        duration_tracker_factory=get_or_create_tracker,
-    )
-    
-    await handler.handle()
+    try:
+        handler = ReciteWebSocketHandler(
+            websocket=websocket,
+            whisper_service=whisper_service,
+            text_aligner=text_aligner,
+            vad_service=vad_service,
+            supabase_client=supabase_client,
+            word_processor_class=WordProcessor,
+            page_tracker=page_tracker,
+            redis_client=redis_client,
+            audio_quality_analyzer=audio_quality_analyzer,
+            audio_enhancer=audio_enhancer,
+            tajweed_analyzer=tajweed_analyzer,
+            duration_tracker_factory=get_or_create_tracker,
+        )
+        
+        await handler.handle()
+    except Exception as e:
+        # Catch any unhandled exception to prevent server crash
+        import traceback
+        print(f"[ERROR] /ws/recite unhandled exception: {e}")
+        print(f"[ERROR] Traceback: {traceback.format_exc()}")
+        # Don't re-raise - just log and let the connection close gracefully
 
 
 # ============================================================================

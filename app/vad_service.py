@@ -182,6 +182,9 @@ class VADService:
                 with torch.no_grad():
                     prob = self.silero_model(audio_tensor, sample_rate).item()
                     speech_probs.append(prob)
+                
+                # 🔧 FIX: Cleanup tensor to prevent GPU memory leak
+                del audio_tensor
             
             # Return average probability (or max for more sensitive detection)
             if speech_probs:

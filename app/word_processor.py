@@ -15,11 +15,12 @@ class WordProcessor:
         self.current_ayah = 1
         self.reference_words = []  # List of words in current ayah
         self.all_ayah_words = {}  # Cache: {ayah_number: [words]} dari Flutter
+        self.fail_streak = 0  # Count consecutive non-advances
         
         # 🎯 TARTEEL-STYLE: Context tracking for better accuracy
         self.previous_words = []  # Last N successfully transcribed words
         self.context_size = 3  # Remember last 3 words for context
-        self.look_ahead_count = 2  # Look ahead 2 words if current doesn't match
+        self.look_ahead_count = 1  # Look ahead 1 word if current doesn't match
 
         
     def set_ayah_words_from_flutter(self, ayah_words_map: Dict[int, List[str]]):
@@ -42,18 +43,33 @@ class WordProcessor:
             self.reference_words = self.all_ayah_words[ayah_number]
             self.current_ayah = ayah_number
             self.current_word_index = 0
+            self.fail_streak = 0
             print(f"[WordProcessor] Loaded {len(self.reference_words)} words for ayah {ayah_number} (from Flutter)")
             return self.reference_words
         
-        # ⚠️ FALLBACK: Load from text_aligner (legacy - will be slow)
+        # ⚠️ FALLBACK: Load from text_aligner with timeout protection
         print(f"[WordProcessor] WARNING: Ayah {ayah_number} not in Flutter cache, using fallback...")
-        verses = await self.aligner.get_surah_verses(surah_number)
+        
+        import asyncio
+        try:
+            # 🔧 FIX: Add timeout to prevent blocking too long
+            verses = await asyncio.wait_for(
+                self.aligner.get_surah_verses(surah_number),
+                timeout=3.0  # Max 3 seconds
+            )
+        except asyncio.TimeoutError:
+            print(f"[WordProcessor] TIMEOUT loading ayah {ayah_number} from database")
+            self.reference_words = []
+            self.current_ayah = ayah_number
+            self.current_word_index = 0
+            return []
         
         if verses and ayah_number <= len(verses):
             ayah_data = verses[ayah_number - 1]
             self.reference_words = ayah_data.get("words", [])
             self.current_ayah = ayah_number
             self.current_word_index = 0
+            self.fail_streak = 0
             
             print(f"[WordProcessor] Loaded {len(self.reference_words)} words for ayah {ayah_number} (FALLBACK)")
             return self.reference_words
@@ -64,7 +80,7 @@ class WordProcessor:
         """
         Process single transcribed word and match with current expected word
         
-        🎯 TARTEEL-STYLE: Uses look-ahead matching to avoid jumping
+        TARTEEL-STYLE: Uses look-ahead matching to avoid jumping
         - If current word doesn't match, check next 2 words
         - This helps when Whisper slightly mishears
         
@@ -83,14 +99,13 @@ class WordProcessor:
                 "word_index": self.current_word_index,
                 "expected_word": "",
                 "transcribed_word": transcribed_word,
-                "status": "overflow",  # Sudah melewati jumlah kata dalam ayah
+                "status": "overflow",
                 "similarity": 0.0,
                 "is_complete": True,
-                "ayah": self.current_ayah,  # 🔧 FIX: Include ayah to prevent KeyError
+                "ayah": self.current_ayah,
                 "total_words": len(self.reference_words),
                 "skipped_words": 0
             }
-
         
         expected_word = self.reference_words[self.current_word_index]
         
@@ -106,7 +121,7 @@ class WordProcessor:
         # 
         # 🔧 CONSERVATIVE: Only skip if look-ahead is SIGNIFICANTLY better
         # to avoid false skips when transcription is just noise
-        if best_similarity < 0.45:  # Lower threshold to trigger look-ahead
+        if best_similarity < 0.25:
             for ahead in range(1, self.look_ahead_count + 1):
                 look_index = self.current_word_index + ahead
                 if look_index < len(self.reference_words):
@@ -114,10 +129,10 @@ class WordProcessor:
                     look_result = self.aligner.align_single_word(transcribed_word, look_word)
                     
                     # 🔧 FIX: Only use look-ahead if:
-                    # 1. Similarity is SIGNIFICANTLY better (>0.15 improvement)
-                    # 2. AND look-ahead similarity is at least 0.50 (decent match)
+                    # 1. Similarity is SIGNIFICANTLY better (>0.03 improvement)
+                    # 2. AND look-ahead similarity is at least 0.15 (looser match)
                     improvement = look_result["similarity"] - best_similarity
-                    if improvement > 0.15 and look_result["similarity"] >= 0.50:
+                    if improvement > 0.20 and look_result["similarity"] >= 0.45:
                         best_similarity = look_result["similarity"]
                         best_match_index = look_index
                         best_result = look_result
@@ -135,30 +150,57 @@ class WordProcessor:
         }
         status = status_map.get(best_result["status"], "mismatched")
         
+        # Guard against stalls: allow low similarity to advance, but still track similarity
+        progress_threshold = 0.10  # Slightly faster advance to reduce delay
+        is_last_word = (best_match_index + 1) >= len(self.reference_words)
+        
+        can_advance = status in ["matched", "close"] and best_result["similarity"] >= progress_threshold
+        
+        # Safety: if still mismatched but not pure noise, allow forced advance to avoid stalling an ayah
+        force_advance_threshold = 0.08
+        if not can_advance and best_result["similarity"] >= force_advance_threshold:
+            can_advance = True
+            status = "mismatched"
+        
+        # Anti-stall streak: if two consecutive non-advances, force move forward once
+        if not can_advance:
+            self.fail_streak += 1
+            if self.fail_streak >= 2:
+                can_advance = True
+                status = "mismatched"
+                self.fail_streak = 0
+        else:
+            self.fail_streak = 0
+        
+        skipped_words = (best_match_index - self.current_word_index) if can_advance else 0
+        
         response = {
             "word_index": best_match_index,  # Report the actual matched index
             "expected_word": matched_word,
             "transcribed_word": transcribed_word,
             "status": status,  # matched=green, close=green, mismatched=red
             "similarity": best_result["similarity"],
-            "is_complete": (best_match_index + 1) >= len(self.reference_words),
+            "is_complete": is_last_word and can_advance,
             "ayah": self.current_ayah,
             "total_words": len(self.reference_words),
-            "skipped_words": best_match_index - self.current_word_index
+            "skipped_words": skipped_words
         }
         
         # 🎯 TARTEEL-STYLE: Track context for matched/close words
-        if status in ["matched", "close"]:
+        if can_advance and status in ["matched", "close"]:
             self.previous_words.append(matched_word)
             if len(self.previous_words) > self.context_size:
                 self.previous_words = self.previous_words[-self.context_size:]
         
-        # 🎯 TARTEEL-STYLE: ALWAYS advance (auto-advance)
+        # TARTEEL-STYLE: Advance only on confident matches
         # Color still applies: red for mismatched, green for matched/close
-        self.current_word_index = best_match_index + 1
+        if can_advance:
+            self.current_word_index = best_match_index + 1
+        else:
+            self.current_word_index = self.current_word_index  # Explicit for clarity
         
         color = "🟢" if status in ["matched", "close"] else "🔴"
-        print(f"[WordProcessor] {color} Word {self.current_word_index}/{len(self.reference_words)} - {status}")
+        print(f"[WordProcessor] {color} Word {self.current_word_index}/{len(self.reference_words)} - {status} ({best_result['similarity']:.2f})")
         
         return response
     

@@ -14,9 +14,12 @@ import asyncio
 import base64
 import json
 import time
+import gc
 from typing import Dict
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from starlette.websockets import WebSocketState
 import numpy as np
+import torch
 
 from ..services.time_tracker import TarteelStyleTimeTracker, tarteel_time_trackers
 from ..services.recitation_service import (
@@ -34,6 +37,10 @@ from ..services.session_service import (
 from ..services.constants import SESSION_TTL
 
 router = APIRouter(tags=["Recitation"])
+
+# GPU Memory cleanup counter
+_inference_count = 0
+_CLEANUP_INTERVAL = 10  # Clear GPU cache every 10 inferences
 
 
 def get_highest_position_from_recitation(session_id: str) -> tuple:
@@ -96,7 +103,8 @@ class ReciteWebSocketHandler:
         self.session = self._init_session()
         self.word_processor = None
         self.sample_rate = 16000
-        self.chunk_duration = 0.8
+        # 🔧 OPTIMIZED: Reduced chunk duration for faster response
+        self.chunk_duration = 0.5  # Was 0.8 - now faster
         self.required_samples = int(self.sample_rate * self.chunk_duration)
     
     def _init_session(self) -> dict:
@@ -123,15 +131,36 @@ class ReciteWebSocketHandler:
             "silence_since": None,
             "hold_duration": 1.0,
             "buffer_duration": 0.0,
+            "enable_audio_enhancement": True,
         }
     
     async def handle(self):
         """Main WebSocket handler loop"""
         await self.websocket.accept()
+        self._is_connected = True
+        self._last_ping = time.time()
         
         try:
-            while True:
-                raw = await self.websocket.receive_text()
+            while self._is_connected:
+                try:
+                    # Use timeout to detect stale connections
+                    raw = await asyncio.wait_for(
+                        self.websocket.receive_text(),
+                        timeout=10.0  # 10 second timeout
+                    )
+                except asyncio.TimeoutError:
+                    # Send ping to keep connection alive
+                    try:
+                        await self.websocket.send_json({"type": "ping", "t": time.time()})
+                        self._last_ping = time.time()
+                        continue
+                    except:
+                        self._is_connected = False
+                        break
+                except Exception:
+                    self._is_connected = False
+                    break
+                
                 message = json.loads(raw)
                 mtype = message.get("type")
                 
@@ -149,26 +178,37 @@ class ReciteWebSocketHandler:
                 elif mtype == "continue":
                     await self._handle_continue(message)
                 elif mtype == "heartbeat":
-                    await self.websocket.send_json({
-                        "type": "heartbeat_ack",
-                        "timestamp": time.time()
-                    })
+                    try:
+                        await self.websocket.send_json({
+                            "type": "heartbeat_ack",
+                            "timestamp": time.time()
+                        })
+                    except:
+                        self._is_connected = False
+                        break
                 else:
-                    await self.websocket.send_json({
-                        "type": "error",
-                        "message": f"Unknown message type: {mtype}"
-                    })
+                    try:
+                        await self.websocket.send_json({
+                            "type": "error",
+                            "message": f"Unknown message type: {mtype}"
+                        })
+                    except:
+                        self._is_connected = False
+                        break
         
         except WebSocketDisconnect:
-            await self._handle_disconnect()
+            self._is_connected = False
         except Exception as e:
             import traceback
             print(f"/ws/recite error: {e}")
             print(f"Traceback: {traceback.format_exc()}")
+            self._is_connected = False
+        finally:
+            # Always try to save session on exit
             try:
-                await self.websocket.send_json({"type": "error", "message": str(e)})
-            except:
-                pass
+                await self._handle_disconnect()
+            except Exception as e:
+                print(f"[WARN] Error in disconnect handler: {e}")
     
     async def _handle_start(self, message: dict):
         """Handle session start message"""
@@ -228,8 +268,22 @@ class ReciteWebSocketHandler:
         
         # Initialize word processor
         self.word_processor = self.WordProcessorClass(self.text_aligner)
+        
+        # 🔧 FIX: If Flutter didn't send ayah_words, extract from pre-loaded verses
+        # This prevents slow per-ayah database calls during recitation
         if self.session.get("ayah_words"):
             self.word_processor.set_ayah_words_from_flutter(self.session["ayah_words"])
+        elif self.session.get("verses"):
+            # Extract words from verses loaded at start
+            extracted_words = {}
+            for verse in self.session["verses"]:
+                ayah_num = verse.get("number", 1)
+                words = verse.get("words", [])
+                if words:
+                    extracted_words[ayah_num] = words
+            if extracted_words:
+                self.word_processor.set_ayah_words_from_flutter(extracted_words)
+                print(f"[PRELOAD] Extracted {len(extracted_words)} ayahs from pre-loaded verses")
         
         start_ayah = self.session["current_ayah"]
         start_word = self.session["current_word"] - 1
@@ -384,7 +438,7 @@ class ReciteWebSocketHandler:
         self.session["max_buffer_duration"] = float(message.get("max_buffer_duration", 2.0))
         self.session["max_chunk_duration"] = float(message.get("max_chunk_duration", 1.5))
         self.session["hold_duration"] = float(message.get("hold_duration", 1.0))
-        self.session["enable_audio_enhancement"] = bool(message.get("enable_audio_enhancement", False))
+        self.session["enable_audio_enhancement"] = bool(message.get("enable_audio_enhancement", True))
     
     async def _handle_audio(self, message: dict):
         """Handle incoming audio data"""
@@ -404,64 +458,58 @@ class ReciteWebSocketHandler:
         self.session["buffer_duration"] = len(self.session["audio_buffer"]) / self.sample_rate
         
         await self._process_buffer()
-    
     async def _process_buffer(self):
         """Process audio buffer and emit progress"""
+        global _inference_count
+        
+        # Check connection
+        if not getattr(self, '_is_connected', True):
+            return
+        
         buffer_samples = len(self.session["audio_buffer"])
         if buffer_samples == 0:
             return
         
         buffer_duration = buffer_samples / self.sample_rate
-        self.session["buffer_duration"] = buffer_duration
         
-        queue_min_duration = self.session.get("queue_min_duration", 0.5)
-        if buffer_duration < queue_min_duration:
+        # 🔧 CRITICAL FIX: Lower threshold for faster processing
+        if buffer_duration < 0.6:  # Process every 0.6 seconds
             return
         
-        if buffer_samples < self.required_samples:
-            return
+        # Consume older audio if buffer too large to prevent backlog
+        max_buffer = 1.5  # Max 1.5 seconds in buffer
+        if buffer_duration > max_buffer:
+            excess = int((buffer_duration - max_buffer) * self.sample_rate)
+            self.session["audio_buffer"] = self.session["audio_buffer"][excess:]
+            buffer_samples = len(self.session["audio_buffer"])
         
-        max_chunk_seconds = min(
-            self.session.get("max_chunk_duration", 3.0),
-            self.session.get("max_buffer_duration", 3.0)
-        )
-        chunk_seconds = min(buffer_duration, max_chunk_seconds)
-        slice_end = max(self.required_samples, int(chunk_seconds * self.sample_rate))
-        slice_end = min(slice_end, buffer_samples)
-        
+        # Take audio chunk
+        slice_end = min(buffer_samples, int(1.2 * self.sample_rate))  # Max 1.2 sec
         audio_chunk = np.array(self.session["audio_buffer"][:slice_end], dtype=np.float32)
         
-        # VAD check
-        has_speech = self.vad_service.detect_speech(audio_chunk, self.sample_rate)
-        
-        # Time tracking
-        chunk_duration_secs = len(audio_chunk) / self.sample_rate
-        if self.session.get("session_id") in tarteel_time_trackers:
-            tarteel_time_trackers[self.session["session_id"]].on_audio_chunk(has_speech, chunk_duration_secs)
-        
-        if not has_speech:
-            if self.session.get("silence_since") is None:
-                self.session["silence_since"] = time.time()
-            self.session["silence_streak"] = self.session.get("silence_streak", 0) + 1
-            if self.session["silence_streak"] >= 4:
-                self.vad_service.tighten()
-            self._consume_buffer(max(1, min(slice_end // 2, int(self.sample_rate * 0.6))))
-            return
-        
-        self.session["silence_streak"] = 0
-        self.vad_service.relax(1.02)
-        self.session["silence_since"] = None
-        
-        # Audio enhancement
-        enhanced_audio = audio_chunk
-        if self.audio_enhancer and self.session.get("enable_audio_enhancement", False):
-            try:
-                enhanced_audio = self.audio_enhancer.enhance_audio(audio_chunk, self.sample_rate)
-            except:
-                enhanced_audio = audio_chunk
+        # 🔧 SKIP VAD - causes 1000ms+ warmup delay
+        # Just transcribe everything - Whisper handles silence well
         
         # Transcription
-        result = self.whisper_service.transcribe(enhanced_audio, language="ar", return_diagnostics=True)
+        t_start = time.time()
+        try:
+            result = self.whisper_service.transcribe(audio_chunk, language="ar", return_diagnostics=True)
+        except Exception as whisper_err:
+            print(f"[WHISPER ERROR] {whisper_err}")
+            self._consume_buffer(slice_end)
+            return
+        whisper_ms = (time.time() - t_start) * 1000
+        
+        # Yield control immediately after heavy processing
+        await asyncio.sleep(0)
+        
+        # GPU Memory Management
+        _inference_count += 1
+        if _inference_count >= _CLEANUP_INTERVAL:
+            _inference_count = 0
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        
         if isinstance(result, dict):
             transcription = result.get("text")
         else:
@@ -469,11 +517,13 @@ class ReciteWebSocketHandler:
         
         if not transcription:
             self.session["miss_streak"] = self.session.get("miss_streak", 0) + 1
-            self._consume_buffer(max(1, min(slice_end // 3, int(self.sample_rate * 1.0))))
+            self._consume_buffer(slice_end // 2)
             return
         
         self.session["miss_streak"] = 0
-        print(f"🎤 Transcription: '{transcription[:50]}..'" if len(transcription) > 50 else f"🎤 Transcription: '{transcription}'")
+        
+        total_ms = (time.time() - t_start) * 1000
+        print(f"🎤 '{transcription}' [Whisper:{whisper_ms:.0f}ms Total:{total_ms:.0f}ms]")
         
         # Word-by-word processing
         if self.word_processor:
@@ -484,11 +534,6 @@ class ReciteWebSocketHandler:
                 word_ayah = word_result["ayah"]
                 word_idx = word_result["word_index"]
                 similarity = word_result.get("similarity", 0.0)
-                
-                # 🔧 REMOVED: Old filter that skipped mismatched words
-                # This was preventing red color from appearing in frontend
-                # Now ALL statuses are sent (matched=green, close=green, mismatched=red)
-
                 
                 # Save to Redis
                 update_word_status(
@@ -513,19 +558,29 @@ class ReciteWebSocketHandler:
                 
                 self.session["location"] = f"{self.session['surah']}:{word_ayah}:{word_idx + 1}"
                 
-                await self.websocket.send_json({
-                    "type": "word_feedback",
-                    "surah": self.session["surah"],
-                    "ayah": word_ayah,
-                    "word_index": word_idx,
-                    "expected_word": word_result["expected_word"],
-                    "transcribed_word": word_result["transcribed_word"],
-                    "status": word_status,
-                    "similarity": word_result["similarity"],
-                    "total_words": word_result["total_words"],
-                    "is_complete": word_result["is_complete"],
-                    "next_word_index": self.word_processor.current_word_index if self.word_processor else word_idx + 1
-                })
+                # 🔧 FIX: Check connection state and stop if disconnected
+                if not getattr(self, '_is_connected', True):
+                    print("[WS] Connection lost, stopping word processing")
+                    return
+                
+                try:
+                    await self.websocket.send_json({
+                        "type": "word_feedback",
+                        "surah": self.session["surah"],
+                        "ayah": word_ayah,
+                        "word_index": word_idx,
+                        "expected_word": word_result["expected_word"],
+                        "transcribed_word": word_result["transcribed_word"],
+                        "status": word_status,
+                        "similarity": word_result["similarity"],
+                        "total_words": word_result["total_words"],
+                        "is_complete": word_result["is_complete"],
+                        "next_word_index": self.word_processor.current_word_index if self.word_processor else word_idx + 1
+                    })
+                except Exception as send_err:
+                    print(f"[WS] send failed: {send_err}")
+                    self._is_connected = False
+                    return
             
             # Check ayah completion
             if word_results and word_results[-1]["is_complete"]:
@@ -533,7 +588,7 @@ class ReciteWebSocketHandler:
                 next_ayah = completed_ayah + 1
                 total_ayahs = len(self.session.get("verses", []))
                 
-                # 🔧 FIX: Check if next ayah exists before loading
+                # Check if next ayah exists before loading
                 if total_ayahs > 0 and next_ayah > total_ayahs:
                     # Surah is complete!
                     print(f"✅ Surah {self.session['surah']} completed! (Ayah {completed_ayah}/{total_ayahs})")
@@ -561,9 +616,9 @@ class ReciteWebSocketHandler:
                     })
 
         
-        # Consume buffer
-        overlap_keep = int(self.sample_rate * self.session.get("success_overlap", 0.5))
-        overlap_keep = min(overlap_keep, slice_end // 2)
+        # 🔧 OPTIMIZED: Consume most of the buffer after successful transcription
+        # Keep minimal overlap to avoid re-processing
+        overlap_keep = int(self.sample_rate * 0.15)  # Only 150ms overlap (was 500ms)
         self._consume_buffer(max(1, slice_end - overlap_keep))
     
     def _consume_buffer(self, samples: int):
