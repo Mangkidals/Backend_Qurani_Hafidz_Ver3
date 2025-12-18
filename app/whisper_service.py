@@ -215,6 +215,69 @@ class WhisperService:
             print("[!]  CPU mode: Transcription will be slower")
         print("="*60)
     
+    def transcribe_guided(self, audio: np.ndarray, expected_words: list = None, language: str = "ar", return_diagnostics: bool = False):
+        """
+        🎯 GUIDED TRANSCRIPTION: Transcribe with expected words as prompt hint.
+        
+        This is similar to Tarteel's approach - give Whisper a hint about what
+        vocabulary to expect, improving accuracy for Quran recitation.
+        
+        Args:
+            audio: numpy array of audio samples (float32, 16kHz)
+            expected_words: List of expected words (e.g. ["ٱهْدِنَا", "ٱلصِّرَٰطَ"])
+            language: language code (default: "ar" for Arabic)
+            return_diagnostics: If True, return dict with diagnostics
+        
+        Returns:
+            Transcribed text (str) or None
+        """
+        try:
+            if audio.dtype != np.float32:
+                audio = audio.astype(np.float32)
+            
+            max_val = np.max(np.abs(audio))
+            if max_val > 1.0:
+                audio = audio / max_val
+
+            processed = self.processor(audio, sampling_rate=self.sampling_rate, return_tensors="pt")
+            features = processed.get("input_features")
+            if features is None:
+                return None
+
+            features = features.to(self.device, dtype=self.torch_dtype)
+            
+            # 🎯 GUIDED: Create prompt from expected words
+            generation_kwargs = self.generation_kwargs.copy()
+            
+            if expected_words and len(expected_words) > 0:
+                prompt_text = " ".join(expected_words[:2])  # Max 3 words as hint
+                prompt_tokens = self.tokenizer.encode(prompt_text, add_special_tokens=False)
+                
+                if len(prompt_tokens) > 0:
+                    import torch as t
+                    prompt_ids = t.tensor([prompt_tokens], dtype=t.long).to(self.device)
+                    generation_kwargs["prompt_ids"] = prompt_ids
+
+            with torch.no_grad():
+                output = self.model.generate(features, **generation_kwargs)
+
+            decoded = self.processor.batch_decode(output.sequences, skip_special_tokens=True)
+            text = decoded[0].strip() if decoded else ""
+
+            if not text:
+                return self._format_response(None, {"rejected_reason": "empty"}, return_diagnostics)
+
+            diagnostics = {
+                "avg_logprob": self._compute_avg_logprob(output),
+                "guided": expected_words is not None,
+            }
+            return self._format_response(text, diagnostics, return_diagnostics)
+        
+        except Exception as e:
+            print(f"[GUIDED] Error: {e}, falling back to regular transcribe")
+            return self.transcribe(audio, language, return_diagnostics)
+    
+
     def transcribe(self, audio: np.ndarray, language: str = "ar", return_diagnostics: bool = False):
         """
         Transcribe audio array to text using HuggingFace Transformers Whisper

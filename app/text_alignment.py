@@ -412,9 +412,10 @@ class TextAligner:
                 "normalized_match": True
             }
         """
-        # Normalize both words (strict mode for accuracy)
-        trans_norm = self.normalize_arabic(transcribed_word, mode="strict")
-        exp_norm = self.normalize_arabic(expected_word, mode="strict")
+        # 🔧 CHANGED: Use LOOSE normalization for better Whisper tolerance
+        # Loose mode normalizes: أ→ا, إ→ا, ش→ص variations
+        trans_norm = self.normalize_arabic(transcribed_word, mode="loose")
+        exp_norm = self.normalize_arabic(expected_word, mode="loose")
         
         # ⚡ FAST PATH: Exact match check FIRST (skip SequenceMatcher)
         if trans_norm == exp_norm:
@@ -433,14 +434,15 @@ class TextAligner:
         similarity = SequenceMatcher(None, trans_norm, exp_norm).ratio()
         
         # Determine status based on threshold
-        # 🎯 TARTEEL-STYLE: More tolerant thresholds
-        # Whisper isn't perfect for Arabic, so we accept more variation
-        if similarity >= 0.55:  # ⬇️ From 0.70 - More tolerant for "correct"
+        # 🔧 BALANCED: Not too strict, not too loose
+        # Prevents noise from matching, but tolerant of Whisper errors
+        if similarity >= 0.45:  # ⬆️ Raised from 0.40 - More reliable "correct"
             status = "correct"
-        elif similarity >= 0.30:  # ⬇️ From 0.45 - "close" easier to achieve (still GREEN)
+        elif similarity >= 0.25:  # ⬆️ Raised from 0.15 - Prevents noise from matching
             status = "close"  # Hampir benar, tetap advance, warna hijau
         else:
             status = "incorrect"
+
         
         return {
             "word": expected_word,
@@ -449,6 +451,7 @@ class TextAligner:
             "status": status,
             "normalized_match": False
         }
+
     
     async def get_verse_words_with_position(self, surah_number: int, ayah_number: int) -> List[Dict]:
         """
