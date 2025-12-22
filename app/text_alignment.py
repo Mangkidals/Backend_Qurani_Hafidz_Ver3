@@ -262,11 +262,91 @@ class TextAligner:
         """
         Compare single word with expected word (for per-word verification)
         
-        🔧 OPTIMIZED: More tolerant thresholds for faster word advancement
+        🔧 FIX: Handle multi-word transcriptions (e.g., "بِسْمِ اللَّهِ")
+        by extracting the first word for comparison
+        
+        Args:
+            transcribed_word: Word from speech recognition (may contain spaces)
+            expected_word: Expected word from Quran
+        
+        Returns:
+            {
+                "word": expected_word,
+                "transcribed": transcribed_word,
+                "similarity": 0.85,
+                "status": "correct",  # "correct", "incorrect", "close"
+                "normalized_match": True
+            }
         """
-        # Use LOOSE normalization for better Whisper tolerance
-        trans_norm = self.normalize_arabic(transcribed_word, mode="loose")
-        exp_norm = self.normalize_arabic(expected_word, mode="loose")
+        # 🔧 EDGE CASE: Handle None or empty inputs
+        if not transcribed_word or not expected_word:
+            return {
+                "word": expected_word or "",
+                "transcribed": transcribed_word or "",
+                "similarity": 0.0,
+                "status": "incorrect",
+                "normalized_match": False
+            }
+        
+        # 🔧 FIX: Handle multi-word transcriptions (Whisper sometimes outputs 2+ words)
+        # Strategy: Try to find expected word in any part of transcription
+        trans_norm_full = self.normalize_arabic(transcribed_word, mode="strict")
+        exp_norm = self.normalize_arabic(expected_word, mode="strict")
+        
+        # 🔧 DEBUG: Log what we're comparing
+        # print(f"[ALIGN] Trans: '{transcribed_word}' -> '{trans_norm_full}' | Exp: '{expected_word}' -> '{exp_norm}'")
+        
+        # 🔧 EDGE CASE: Handle empty normalized strings
+        if not trans_norm_full or not exp_norm:
+            return {
+                "word": expected_word,
+                "transcribed": transcribed_word,
+                "similarity": 0.0,
+                "status": "incorrect",
+                "normalized_match": False
+            }
+        
+        # Split transcribed text into words
+        trans_words = trans_norm_full.split()
+        
+        # 🔧 EDGE CASE: Empty after split
+        if not trans_words:
+            return {
+                "word": expected_word,
+                "transcribed": transcribed_word,
+                "similarity": 0.0,
+                "status": "incorrect",
+                "normalized_match": False
+            }
+        
+        # If transcription has multiple words, try each one
+        if len(trans_words) > 1:
+            best_similarity = 0.0
+            best_trans = trans_words[0]
+            
+            for trans_word in trans_words:
+                # Exact match check
+                if trans_word == exp_norm:
+                    return {
+                        "word": expected_word,
+                        "transcribed": transcribed_word,
+                        "similarity": 1.0,
+                        "status": "correct",
+                        "normalized_match": True
+                    }
+                
+                # Similarity check
+                sim = SequenceMatcher(None, trans_word, exp_norm).ratio()
+                if sim > best_similarity:
+                    best_similarity = sim
+                    best_trans = trans_word
+            
+            # Use best match from multi-word transcription
+            trans_norm = best_trans
+            similarity = best_similarity
+        else:
+            trans_norm = trans_norm_full
+            similarity = None  # Will calculate below
         
         # ⚡ FAST PATH: Exact match
         if trans_norm == exp_norm:
@@ -289,15 +369,17 @@ class TextAligner:
                     "normalized_match": False
                 }
         
-        # Calculate similarity
-        similarity = SequenceMatcher(None, trans_norm, exp_norm).ratio()
+        # Calculate similarity if not already computed
+        if similarity is None:
+            similarity = SequenceMatcher(None, trans_norm, exp_norm).ratio()
         
-        # 🎯 BALANCED THRESHOLDS
-        # More tolerant to allow word advancement, but not too low
-        if similarity >= 0.18:
+        # Determine status based on threshold
+        # 🔧 BALANCED: Not too strict, not too loose
+        # Prevents noise from matching, but tolerant of Whisper errors
+        if similarity >= 0.45:  # ⬆️ Raised from 0.40 - More reliable "correct"
             status = "correct"
-        elif similarity >= 0.08:
-            status = "close"  # Advance with green color
+        elif similarity >= 0.25:  # ⬆️ Raised from 0.15 - Prevents noise from matching
+            status = "close"  # Hampir benar, tetap advance, warna hijau
         else:
             status = "incorrect"
         

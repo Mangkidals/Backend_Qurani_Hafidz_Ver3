@@ -30,7 +30,7 @@ class VADService:
         self.use_silero = use_silero
         self.silero_model = None
         self.silero_utils = None
-        self.speech_threshold = 0.5
+        self.speech_threshold = 0.85  # 🔧 Very strict: require 85% confidence for speech
         self._silero_initialized = False
         
         # Statistics

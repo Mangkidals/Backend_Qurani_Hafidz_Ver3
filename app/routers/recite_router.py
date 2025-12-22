@@ -147,7 +147,7 @@ class ReciteWebSocketHandler:
                     # Use timeout to detect stale connections
                     raw = await asyncio.wait_for(
                         self.websocket.receive_text(),
-                        timeout=10.0  # 10 second timeout
+                        timeout=30.0  # 🔧 INCREASED from 10s to prevent disconnect during ayah transitions
                     )
                 except asyncio.TimeoutError:
                     # Send ping to keep connection alive
@@ -489,8 +489,25 @@ class ReciteWebSocketHandler:
         slice_end = min(buffer_samples, int(1.2 * self.sample_rate))  # Max 1.2 sec
         audio_chunk = np.array(self.session["audio_buffer"][:slice_end], dtype=np.float32)
         
-        # 🔧 SKIP VAD - causes 1000ms+ warmup delay
-        # Just transcribe everything - Whisper handles silence well
+        # 🎤 SILERO VAD - Primary speech detection (more accurate than RMS)
+        # Only process when neural network detects actual speech
+        vad_result = self.vad_service.detect_speech_detailed(audio_chunk, self.sample_rate)
+        
+        # 🔧 DEBUG: Log VAD results
+        print(f"[VAD] is_speech={vad_result['is_speech']} confidence={vad_result.get('confidence', 0):.2f} energy={vad_result.get('energy_level', 0):.4f}")
+        
+        if not vad_result['is_speech']:
+            # No speech detected by Silero - skip Whisper processing
+            self._consume_buffer(slice_end // 2)
+            return
+        
+        # 🔧 RMS ENERGY MINIMUM - Filter low-energy false positives
+        # Real speech has energy 0.05+, hallucinations often from noise at 0.02-0.04
+        energy = vad_result.get('energy_level', 0)
+        if energy < 0.05:
+            print(f"[SKIP] Low energy ({energy:.4f}) - not real speech")
+            self._consume_buffer(slice_end // 2)
+            return
         
         # Transcription
         t_start = time.time()
@@ -523,6 +540,42 @@ class ReciteWebSocketHandler:
             return
         
         self.session["miss_streak"] = 0
+        
+        # 🔧 HALLUCINATION DETECTION: Skip repeated transcriptions
+        # If Whisper outputs the same text 3+ times in a row, it's likely hallucinating
+        last_transcripts = self.session.get("last_transcripts", [])
+        last_transcripts.append(transcription)
+        if len(last_transcripts) > 5:
+            last_transcripts = last_transcripts[-5:]
+        self.session["last_transcripts"] = last_transcripts
+        
+        # Count how many times the same transcription appeared consecutively
+        repeat_count = 0
+        for t in reversed(last_transcripts):
+            if t == transcription:
+                repeat_count += 1
+            else:
+                break
+        
+        if repeat_count >= 3:
+            print(f"[HALLUCINATION] Skipping repeated transcript: '{transcription}' (x{repeat_count})")
+            self._consume_buffer(slice_end)
+            return
+        
+        # 🔧 PATTERN DETECTION: Check for hallucination patterns
+        # Common hallucination: starts with "وَالْ" or similar prefixes repeated
+        hallucination_patterns = ["وَالْمُؤْت", "وَالْمُؤْ", "وَالْمُ"]
+        pattern_match_count = 0
+        for t in last_transcripts[-4:]:
+            for pattern in hallucination_patterns:
+                if t.startswith(pattern):
+                    pattern_match_count += 1
+                    break
+        
+        if pattern_match_count >= 3:
+            print(f"[HALLUCINATION PATTERN] Skipping similar transcripts (pattern detected)")
+            self._consume_buffer(slice_end)
+            return
         
         total_ms = (time.time() - t_start) * 1000
         print(f"🎤 '{transcription}' [Whisper:{whisper_ms:.0f}ms Total:{total_ms:.0f}ms]")

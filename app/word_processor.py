@@ -9,6 +9,18 @@ from typing import List, Dict, Optional
 from .text_alignment import TextAligner
 
 class WordProcessor:
+    # Arabic numeral characters (٠١٢٣٤٥٦٧٨٩) - ayah markers to skip
+    ARABIC_NUMERALS = set('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹0123456789')
+    
+    @staticmethod
+    def is_ayah_marker(word: str) -> bool:
+        """Check if word is an ayah number marker (should be skipped)"""
+        if not word:
+            return False
+        # Remove spaces and check if all characters are Arabic/Persian numerals
+        cleaned = word.strip()
+        return all(c in WordProcessor.ARABIC_NUMERALS for c in cleaned)
+    
     def __init__(self, text_aligner: TextAligner):
         self.aligner = text_aligner
         self.current_word_index = 0
@@ -20,18 +32,32 @@ class WordProcessor:
         # 🎯 TARTEEL-STYLE: Context tracking for better accuracy
         self.previous_words = []  # Last N successfully transcribed words
         self.context_size = 3  # Remember last 3 words for context
-        self.look_ahead_count = 1  # Look ahead 1 word if current doesn't match
+        self.look_ahead_count = 0  # Look ahead 2 words if current doesn't match
 
         
     def set_ayah_words_from_flutter(self, ayah_words_map: Dict[int, List[str]]):
         """
         Set words langsung dari Flutter (tidak perlu fetch dari database)
         
+        🔧 FIX: Filters out ayah number markers (١, ٢, ٣, etc.)
+        
         Args:
             ayah_words_map: {1: ["بِسْمِ", "اللَّهِ", ...], 2: [...], ...}
         """
-        self.all_ayah_words = ayah_words_map
-        print(f"[WordProcessor] Received {len(ayah_words_map)} ayahs from Flutter")
+        # Filter out ayah markers from each ayah's words
+        filtered_map = {}
+        total_filtered = 0
+        for ayah_num, words in ayah_words_map.items():
+            filtered_words = [w for w in words if not self.is_ayah_marker(w)]
+            filtered_map[ayah_num] = filtered_words
+            total_filtered += len(words) - len(filtered_words)
+        
+        self.all_ayah_words = filtered_map
+        
+        if total_filtered > 0:
+            print(f"[WordProcessor] Received {len(ayah_words_map)} ayahs from Flutter (filtered {total_filtered} ayah markers)")
+        else:
+            print(f"[WordProcessor] Received {len(ayah_words_map)} ayahs from Flutter")
         
     async def load_ayah_words(self, surah_number: int, ayah_number: int):
         """
@@ -108,6 +134,31 @@ class WordProcessor:
             }
         
         expected_word = self.reference_words[self.current_word_index]
+        
+        # 🔧 FIX: Auto-skip ayah number markers (١, ٢, ٣, etc.)
+        # These are page decorations, not words to recite
+        while self.is_ayah_marker(expected_word):
+            print(f"[WP] ⏭️ Skipping ayah marker: '{expected_word}' at idx={self.current_word_index}")
+            self.current_word_index += 1
+            
+            # Check if we've reached end of ayah
+            if self.current_word_index >= len(self.reference_words):
+                return {
+                    "word_index": self.current_word_index - 1,
+                    "expected_word": expected_word,
+                    "transcribed_word": transcribed_word,
+                    "status": "matched",  # Auto-match ayah marker
+                    "similarity": 1.0,
+                    "is_complete": True,
+                    "ayah": self.current_ayah,
+                    "total_words": len(self.reference_words),
+                    "skipped_words": 0
+                }
+            
+            expected_word = self.reference_words[self.current_word_index]
+        
+        # 🔧 DEBUG: Log comparison
+        print(f"[WP DEBUG] Comparing: trans='{transcribed_word}' vs exp='{expected_word}' (idx={self.current_word_index})")
         
         # Calculate similarity using aligner for current expected word
         result = self.aligner.align_single_word(transcribed_word, expected_word)
