@@ -33,6 +33,16 @@ class WordProcessor:
         self.previous_words = []  # Last N successfully transcribed words
         self.context_size = 3  # Remember last 3 words for context
         self.look_ahead_count = 0  # Look ahead 2 words if current doesn't match
+    
+    def get_previous_context(self) -> str:
+        """
+        Get previous matched words as context string for Whisper prompt.
+        Returns last 2-3 matched words joined by space.
+        """
+        if not self.previous_words:
+            return None
+        # Return last 2-3 words as context
+        return " ".join(self.previous_words[-3:])
 
         
     def set_ayah_words_from_flutter(self, ayah_words_map: Dict[int, List[str]]):

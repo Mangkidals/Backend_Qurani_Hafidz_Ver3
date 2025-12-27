@@ -40,7 +40,7 @@ router = APIRouter(tags=["Recitation"])
 
 # GPU Memory cleanup counter
 _inference_count = 0
-_CLEANUP_INTERVAL = 10  # Clear GPU cache every 10 inferences
+_CLEANUP_INTERVAL = 15  # ⚡ OPTIMIZED: Clear GPU cache every 15 inferences (was 5 - too frequent)
 
 
 def get_highest_position_from_recitation(session_id: str) -> tuple:
@@ -103,8 +103,8 @@ class ReciteWebSocketHandler:
         self.session = self._init_session()
         self.word_processor = None
         self.sample_rate = 16000
-        # 🔧 OPTIMIZED: Reduced chunk duration for faster response
-        self.chunk_duration = 0.5  # Was 0.8 - now faster
+        # 🔧 INCREASED: Longer chunks for better Arabic word capture
+        self.chunk_duration = 1.5  # Was 0.5 - longer for complete words
         self.required_samples = int(self.sample_rate * self.chunk_duration)
 
     
@@ -306,10 +306,36 @@ class ReciteWebSocketHandler:
         self.session["page_tracker"] = SessionPageTracker(self.session["session_id"], self.page_tracker)
         self.session["page_tracker"].on_location_change(self.session["surah"], self.session["current_ayah"])
         
-        if self.get_or_create_tracker:
-            self.session["duration_tracker"] = self.get_or_create_tracker(self.session["session_id"], "free")
+        # ✅ FIX: Fetch user's ACTUAL subscription plan from Supabase
+        user_plan = "free"  # Default fallback
+        user_uuid = self.session.get("user_uuid")
         
-        print(f"🚀 Session {self.session['session_id']}: Surah {self.session['surah']}, Ayah {self.session['current_ayah']}")
+        if user_uuid:
+            # First check Redis cache
+            if self.redis_client and self.redis_client.is_available():
+                cached_plan = self.redis_client.get_user_plan(user_uuid)
+                if cached_plan.get("plan") != "free" or cached_plan.get("cached_at"):
+                    user_plan = cached_plan.get("plan", "free")
+                    print(f"[PLAN] Using cached plan: {user_plan}")
+                else:
+                    # Cache miss - fetch from Supabase
+                    user_plan = await self.supabase_client.get_user_subscription(user_uuid)
+                    # Cache the result for 5 minutes
+                    self.redis_client.cache_user_plan(user_uuid, user_plan, ttl=300)
+                    print(f"[PLAN] Fetched from Supabase and cached: {user_plan}")
+            else:
+                # No Redis - fetch directly from Supabase
+                user_plan = await self.supabase_client.get_user_subscription(user_uuid)
+                print(f"[PLAN] Fetched from Supabase (no cache): {user_plan}")
+        else:
+            print(f"[PLAN] No user_uuid, defaulting to free")
+        
+        self.session["user_plan"] = user_plan
+        
+        if self.get_or_create_tracker:
+            self.session["duration_tracker"] = self.get_or_create_tracker(self.session["session_id"], user_plan)
+        
+        print(f"🚀 Session {self.session['session_id']}: Surah {self.session['surah']}, Ayah {self.session['current_ayah']} [Plan: {user_plan}]")
         
         # Build response
         wsm = recitation_to_word_status_map(self.session["session_id"])
@@ -325,6 +351,7 @@ class ReciteWebSocketHandler:
             "mode": self.session["mode"],
             "word_status_map": wsm,
             "stats": stats,
+            "user_plan": user_plan,  # ✅ NEW: Send plan to Flutter
             "message": "Recording started. Send audio chunks as base64 via type=audio",
             "expected_ayah": self.session["current_ayah"],
         })
@@ -467,15 +494,14 @@ class ReciteWebSocketHandler:
         # Check connection
         if not getattr(self, '_is_connected', True):
             return
-        
         buffer_samples = len(self.session["audio_buffer"])
         if buffer_samples == 0:
             return
         
         buffer_duration = buffer_samples / self.sample_rate
         
-        # 🔧 CRITICAL FIX: Lower threshold for faster processing
-        if buffer_duration < 0.6:  # Process every 0.6 seconds
+        # 🚀 OPTIMIZED: Increase interval to 0.8s for lighter processing
+        if buffer_duration < 0.8:  # Was 0.6s - lighter processing
             return
         
         # Consume older audio if buffer too large to prevent backlog
@@ -486,15 +512,22 @@ class ReciteWebSocketHandler:
             buffer_samples = len(self.session["audio_buffer"])
         
         # Take audio chunk
-        slice_end = min(buffer_samples, int(1.2 * self.sample_rate))  # Max 1.2 sec
+        slice_end = min(buffer_samples, int(1.5 * self.sample_rate))  # Max 1.5 sec
         audio_chunk = np.array(self.session["audio_buffer"][:slice_end], dtype=np.float32)
         
         # 🎤 SILERO VAD - Primary speech detection (more accurate than RMS)
         # Only process when neural network detects actual speech
         vad_result = self.vad_service.detect_speech_detailed(audio_chunk, self.sample_rate)
         
-        # 🔧 DEBUG: Log VAD results
-        print(f"[VAD] is_speech={vad_result['is_speech']} confidence={vad_result.get('confidence', 0):.2f} energy={vad_result.get('energy_level', 0):.4f}")
+        # 🚀 OPTIMIZED: Only log VAD when speech detected (reduce log spam)
+        if vad_result['is_speech']:
+            print(f"[VAD] SPEECH confidence={vad_result.get('confidence', 0):.2f} energy={vad_result.get('energy_level', 0):.4f}")
+        
+        # ⏱️ TIME TRACKING: Update time tracker with VAD result
+        if self.session.get("session_id") in tarteel_time_trackers:
+            tracker = tarteel_time_trackers[self.session["session_id"]]
+            chunk_duration = slice_end / self.sample_rate  # Duration in seconds
+            tracker.on_audio_chunk(vad_result['is_speech'], chunk_duration)
         
         if not vad_result['is_speech']:
             # No speech detected by Silero - skip Whisper processing
@@ -580,6 +613,9 @@ class ReciteWebSocketHandler:
         total_ms = (time.time() - t_start) * 1000
         print(f"🎤 '{transcription}' [Whisper:{whisper_ms:.0f}ms Total:{total_ms:.0f}ms]")
         
+        # ⚡ REMOVED: 700ms artificial delay (was killing UX)
+        # Results now appear immediately after processing
+        
         # Word-by-word processing
         if self.word_processor:
             word_results = self.word_processor.process_transcript_words(transcription)
@@ -648,13 +684,18 @@ class ReciteWebSocketHandler:
                     # Surah is complete!
                     print(f"✅ Surah {self.session['surah']} completed! (Ayah {completed_ayah}/{total_ayahs})")
                     
-                    await self.websocket.send_json({
-                        "type": "surah_complete",
-                        "surah": self.session["surah"],
-                        "total_ayahs": total_ayahs,
-                        "ayah": completed_ayah,
-                        "message": f"Surah {self.session['surah']} completed!"
-                    })
+                    try:
+                        await self.websocket.send_json({
+                            "type": "surah_complete",
+                            "surah": self.session["surah"],
+                            "total_ayahs": total_ayahs,
+                            "ayah": completed_ayah,
+                            "message": f"Surah {self.session['surah']} completed!"
+                        })
+                    except Exception as e:
+                        print(f"[WS] send failed on surah_complete: {e}")
+                        self._is_connected = False
+                        return
                 else:
                     # Load next ayah
                     await self.word_processor.load_ayah_words(self.session["surah"], next_ayah)
@@ -663,12 +704,17 @@ class ReciteWebSocketHandler:
                     self.session["current_ayah"] = next_ayah
                     self.session["current_word"] = 1
                     
-                    await self.websocket.send_json({
-                        "type": "ayah_complete",
-                        "surah": self.session["surah"],
-                        "ayah": completed_ayah,
-                        "next_ayah": next_ayah
-                    })
+                    try:
+                        await self.websocket.send_json({
+                            "type": "ayah_complete",
+                            "surah": self.session["surah"],
+                            "ayah": completed_ayah,
+                            "next_ayah": next_ayah
+                        })
+                    except Exception as e:
+                        print(f"[WS] send failed on ayah_complete: {e}")
+                        self._is_connected = False
+                        return
 
         
         # 🔧 OPTIMIZED: Consume most of the buffer after successful transcription
@@ -738,20 +784,43 @@ class ReciteWebSocketHandler:
                 pages_read=pages_read
             )
             print(f"[SUPABASE] Session completed - location: {final_location}")
+            
+            # 📊 Update user profile stats (engagement time, ayahs, sessions)
+            if self.session.get("user_uuid"):
+                ayahs_count = len(stats.get("word_status_map", {}).keys()) if stats.get("word_status_map") else 0
+                await self.supabase_client.update_user_stats(
+                    user_uuid=self.session["user_uuid"],
+                    recite_time_seconds=recite_time_seconds,
+                    ayahs_read=ayahs_count,
+                    sessions_count=1
+                )
         except Exception as e:
             print(f"[WARN] Failed to save session: {e}")
         
-        await self.websocket.send_json({
-            "type": "summary",
-            "ayah": ayah_number,
-            "matched": stats.get("accuracy", 0.0),
-            "errors": 0.0,
-            "skipped": 0.0,
-            "expected_ayah": self.session.get("expected_ayah", 1),
-        })
+        # ⚡ MEMORY CLEANUP: Remove session tracker to prevent memory leaks
+        session_id = self.session.get("session_id")
+        if session_id and session_id in tarteel_time_trackers:
+            del tarteel_time_trackers[session_id]
+            print(f"[CLEANUP] Removed time tracker for session {session_id}")
         
-        await self.websocket.send_json({"type": "info", "message": "Recording stopped."})
-        await self.websocket.close()
+        try:
+            await self.websocket.send_json({
+                "type": "summary",
+                "ayah": ayah_number,
+                "matched": stats.get("accuracy", 0.0),
+                "errors": 0.0,
+                "skipped": 0.0,
+                "expected_ayah": self.session.get("expected_ayah", 1),
+            })
+            
+            await self.websocket.send_json({"type": "info", "message": "Recording stopped."})
+        except Exception as e:
+            print(f"[WS] send failed on stop: {e}")
+        
+        try:
+            await self.websocket.close()
+        except:
+            pass
     
     async def _handle_pause(self, message: dict):
         """Handle session pause"""
@@ -817,20 +886,34 @@ class ReciteWebSocketHandler:
                 pages_read=pages_read
             )
             print(f"💾 Session saved to Supabase on PAUSE")
+            
+            # 📊 Update user profile stats on PAUSE too
+            if self.session.get("user_uuid"):
+                ayahs_count = len(wsm.keys()) if wsm else 0
+                await self.supabase_client.update_user_stats(
+                    user_uuid=self.session["user_uuid"],
+                    recite_time_seconds=recite_time_seconds,
+                    ayahs_read=ayahs_count,
+                    sessions_count=0  # Don't increment session count on pause
+                )
         except Exception as e:
             print(f"⚠️ Failed to save session on pause: {e}")
         
-        await self.websocket.send_json({
-            "type": "paused",
-            "session_id": self.session.get("session_id"),
-            "surah": self.session.get("surah", 1),
-            "ayah": current_ayah,
-            "word": current_word,
-            "position": current_word - 1,
-            "location": current_location,
-            "expected_ayah": self.session.get("expected_ayah", 1),
-            "message": "Recitation paused"
-        })
+        try:
+            await self.websocket.send_json({
+                "type": "paused",
+                "session_id": self.session.get("session_id"),
+                "surah": self.session.get("surah", 1),
+                "ayah": current_ayah,
+                "word": current_word,
+                "position": current_word - 1,
+                "location": current_location,
+                "expected_ayah": self.session.get("expected_ayah", 1),
+                "message": "Recitation paused"
+            })
+        except Exception as e:
+            print(f"[WS] send failed on pause: {e}")
+            self._is_connected = False
     
     async def _handle_resume(self, message: dict):
         """Handle session resume"""
@@ -840,35 +923,47 @@ class ReciteWebSocketHandler:
         
         wsm = recitation_to_word_status_map(self.session["session_id"])
         
-        await self.websocket.send_json({
-            "type": "resumed",
-            "session_id": self.session.get("session_id"),
-            "surah": self.session.get("surah", 1),
-            "ayah": self.session.get("current_ayah", 1),
-            "word": self.session.get("current_word", 1),
-            "position": self.session.get("current_word", 1) - 1,
-            "location": self.session.get("location", "1:1:1"),
-            "expected_ayah": self.session.get("expected_ayah", 1),
-            "word_status_map": wsm,
-            "message": "Recitation resumed"
-        })
+        try:
+            await self.websocket.send_json({
+                "type": "resumed",
+                "session_id": self.session.get("session_id"),
+                "surah": self.session.get("surah", 1),
+                "ayah": self.session.get("current_ayah", 1),
+                "word": self.session.get("current_word", 1),
+                "position": self.session.get("current_word", 1) - 1,
+                "location": self.session.get("location", "1:1:1"),
+                "expected_ayah": self.session.get("expected_ayah", 1),
+                "word_status_map": wsm,
+                "message": "Recitation resumed"
+            })
+        except Exception as e:
+            print(f"[WS] send failed on resume: {e}")
+            self._is_connected = False
     
     async def _handle_continue(self, message: dict):
         """Handle continue from different WebSocket"""
         continue_session_id = message.get("session_id")
         if not continue_session_id:
-            await self.websocket.send_json({
-                "type": "error",
-                "message": "session_id required for continue"
-            })
+            try:
+                await self.websocket.send_json({
+                    "type": "error",
+                    "message": "session_id required for continue"
+                })
+            except Exception as e:
+                print(f"[WS] send failed: {e}")
+                self._is_connected = False
             return
         
         saved_data = get_session_metadata(continue_session_id)
         if not saved_data:
-            await self.websocket.send_json({
-                "type": "error",
-                "message": f"Session {continue_session_id} not found"
-            })
+            try:
+                await self.websocket.send_json({
+                    "type": "error",
+                    "message": f"Session {continue_session_id} not found"
+                })
+            except Exception as e:
+                print(f"[WS] send failed: {e}")
+                self._is_connected = False
             return
         
         # Restore session
@@ -900,18 +995,22 @@ class ReciteWebSocketHandler:
         wsm = recitation_to_word_status_map(continue_session_id)
         stats = calculate_stats_from_recitation(continue_session_id)
         
-        await self.websocket.send_json({
-            "type": "continued",
-            "session_id": continue_session_id,
-            "surah": self.session["surah"],
-            "ayah": self.session["current_ayah"],
-            "word": self.session["current_word"],
-            "location": self.session["location"],
-            "mode": self.session["mode"],
-            "word_status_map": wsm,
-            "stats": stats,
-            "message": f"Session continued from {self.session['location']}"
-        })
+        try:
+            await self.websocket.send_json({
+                "type": "continued",
+                "session_id": continue_session_id,
+                "surah": self.session["surah"],
+                "ayah": self.session["current_ayah"],
+                "word": self.session["current_word"],
+                "location": self.session["location"],
+                "mode": self.session["mode"],
+                "word_status_map": wsm,
+                "stats": stats,
+                "message": f"Session continued from {self.session['location']}"
+            })
+        except Exception as e:
+            print(f"[WS] send failed on continue: {e}")
+            self._is_connected = False
     
     async def _handle_disconnect(self):
         """Handle WebSocket disconnect - save session"""
