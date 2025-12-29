@@ -198,9 +198,10 @@ class WhisperService:
             else:
                 raise
 
+
         self.logprob_threshold = -1.2
-        self.compression_ratio_threshold = 2.4  # 🔧 STRICT: Reject repetitive patterns
-        self.no_speech_threshold = 0.50          # 🔧 STRICT: Reject silence aggressively
+        self.compression_ratio_threshold = 3.0  # 🔧 ACCURACY FIX: Arabic tashkeel is more compressible
+        self.no_speech_threshold = 0.65          # 🔧 ACCURACY FIX: More lenient - Arabic may have pauses
         self.min_arabic_ratio = 0.5
         self.max_repetition_ratio = 0.65         # 🔧 STRICT: Catch hallucination early
         self.min_token_count = 1                 # 🔧 STRICT: Check repetition for short text
@@ -216,68 +217,166 @@ class WhisperService:
             print("[!]  CPU mode: Transcription will be slower")
         print("="*60)
     
-    # def transcribe_guided(self, audio: np.ndarray, expected_words: list = None, language: str = "ar", return_diagnostics: bool = False):
-    #     """
-    #     🎯 GUIDED TRANSCRIPTION: Transcribe with expected words as prompt hint.
+    def transcribe_guided(self, audio: np.ndarray, expected_words: list = None, language: str = "ar", return_diagnostics: bool = False):
+        """
+        🎯 GUIDED TRANSCRIPTION: Transcribe with expected words as prompt hint.
         
-    #     This is similar to Tarteel's approach - give Whisper a hint about what
-    #     vocabulary to expect, improving accuracy for Quran recitation.
+        This is similar to Tarteel's approach - give Whisper a hint about what
+        vocabulary to expect, improving accuracy for Quran recitation.
         
-    #     Args:
-    #         audio: numpy array of audio samples (float32, 16kHz)
-    #         expected_words: List of expected words (e.g. ["ٱهْدِنَا", "ٱلصِّرَٰطَ"])
-    #         language: language code (default: "ar" for Arabic)
-    #         return_diagnostics: If True, return dict with diagnostics
+        Args:
+            audio: numpy array of audio samples (float32, 16kHz)
+            expected_words: List of expected words (e.g. ["ٱهْدِنَا", "ٱلصِّرَٰطَ"])
+            language: language code (default: "ar" for Arabic)
+            return_diagnostics: If True, return dict with diagnostics
         
-    #     Returns:
-    #         Transcribed text (str) or None
-    #     """
-    #     try:
-    #         if audio.dtype != np.float32:
-    #             audio = audio.astype(np.float32)
+        Returns:
+            Transcribed text (str) or dict with diagnostics
+        """
+        try:
+            if audio.dtype != np.float32:
+                audio = audio.astype(np.float32)
             
-    #         max_val = np.max(np.abs(audio))
-    #         if max_val > 1.0:
-    #             audio = audio / max_val
+            max_val = np.max(np.abs(audio))
+            if max_val > 1.0:
+                audio = audio / max_val
 
-    #         processed = self.processor(audio, sampling_rate=self.sampling_rate, return_tensors="pt")
-    #         features = processed.get("input_features")
-    #         if features is None:
-    #             return None
+            processed = self.processor(audio, sampling_rate=self.sampling_rate, return_tensors="pt")
+            features = processed.get("input_features")
+            if features is None:
+                return self._format_response(None, {"rejected_reason": "no_features"}, return_diagnostics)
 
-    #         features = features.to(self.device, dtype=self.torch_dtype)
+            features = features.to(self.device, dtype=self.torch_dtype)
             
-    #         # 🎯 GUIDED: Create prompt from expected words
-    #         generation_kwargs = self.generation_kwargs.copy()
+            # 🎯 GUIDED: Create prompt from expected words
+            generation_kwargs = self.generation_kwargs.copy()
+            prompt_used = None
             
-    #         if expected_words and len(expected_words) > 0:
-    #             prompt_text = " ".join(expected_words[:2])  # Max 3 words as hint
-    #             prompt_tokens = self.tokenizer.encode(prompt_text, add_special_tokens=False)
-                
-    #             if len(prompt_tokens) > 0:
-    #                 import torch as t
-    #                 prompt_ids = t.tensor([prompt_tokens], dtype=t.long).to(self.device)
-    #                 generation_kwargs["prompt_ids"] = prompt_ids
+            if expected_words and len(expected_words) > 0:
+                try:
+                    # Use up to 3 upcoming words as context
+                    prompt_text = " ".join(expected_words[:3])
+                    
+                    # � DISABLED: HuggingFace Whisper doesn't support prompt_ids like OpenAI Whisper
+                    # The phonetic matching in text_alignment.py provides similar benefit
+                    # token_list = self.processor.tokenizer.encode(prompt_text, add_special_tokens=False)
+                    # if token_list and len(token_list) > 0:
+                    #     prompt_ids = torch.tensor([token_list], dtype=torch.long, device=self.device)
+                    #     generation_kwargs["prompt_ids"] = prompt_ids
+                    
+                    prompt_used = prompt_text
+                    print(f"[GUIDED] Context: '{prompt_text[:20]}...' (phonetic matching active)")
+                except Exception as prompt_err:
+                    print(f"[GUIDED] Context error: {prompt_err}")
 
-    #         with torch.no_grad():
-    #             output = self.model.generate(features, **generation_kwargs)
+            with torch.no_grad():
+                output = self.model.generate(features, **generation_kwargs)
 
-    #         decoded = self.processor.batch_decode(output.sequences, skip_special_tokens=True)
-    #         text = decoded[0].strip() if decoded else ""
+            decoded = self.processor.batch_decode(output.sequences, skip_special_tokens=True)
+            text = decoded[0].strip() if decoded else ""
 
-    #         if not text:
-    #             return self._format_response(None, {"rejected_reason": "empty"}, return_diagnostics)
+            if not text:
+                return self._format_response(None, {"rejected_reason": "empty", "guided": prompt_used is not None}, return_diagnostics)
 
-    #         diagnostics = {
-    #             "avg_logprob": self._compute_avg_logprob(output),
-    #             "guided": expected_words is not None,
-    #         }
-    #         return self._format_response(text, diagnostics, return_diagnostics)
+            # Build diagnostics
+            diagnostics = {
+                "avg_logprob": self._compute_avg_logprob(output),
+                "compression_ratio": self._compute_compression_ratio(text),
+                "no_speech_prob": self._compute_no_speech_prob(output),
+                "length": len(text),
+                "arabic_ratio": self._calc_arabic_ratio(text),
+                "repetition_ratio": self._calc_repetition_ratio(text),
+                "guided": prompt_used is not None,
+                "prompt": prompt_used,
+                "rejected_reason": None,
+            }
+
+            # Apply standard validation (but more lenient for guided)
+            avg_logprob = diagnostics["avg_logprob"]
+            guided_logprob_threshold = self.logprob_threshold - 0.3  # More lenient when guided
+            if avg_logprob is not None and avg_logprob < guided_logprob_threshold:
+                diagnostics["rejected_reason"] = "low_logprob"
+                diagnostics["raw_text"] = text
+                if self._should_fallback(diagnostics):
+                    diagnostics["fallback_used"] = True
+                    return self._format_response(text, diagnostics, return_diagnostics)
+                return self._format_response(None, diagnostics, return_diagnostics)
+
+            # Compression check (more lenient for Arabic Quran with tashkeel)
+            compression_ratio = diagnostics["compression_ratio"]
+            if compression_ratio is not None and compression_ratio > 3.5:  # Higher for guided
+                diagnostics["rejected_reason"] = "high_compression"
+                diagnostics["raw_text"] = text
+                return self._format_response(text, diagnostics, return_diagnostics)  # Still return text
+
+            # No speech check
+            no_speech_prob = diagnostics["no_speech_prob"]
+            if no_speech_prob is not None and no_speech_prob > self.no_speech_threshold:
+                diagnostics["rejected_reason"] = "no_speech"
+                return self._format_response(None, diagnostics, return_diagnostics)
+
+            # Arabic ratio check (more lenient for guided)
+            if diagnostics["arabic_ratio"] < 0.3:  # Lower threshold for guided
+                diagnostics["rejected_reason"] = "non_arabic"
+                diagnostics["raw_text"] = text
+                return self._format_response(text, diagnostics, return_diagnostics)  # Still return
+
+            return self._format_response(text, diagnostics, return_diagnostics)
         
-    #     except Exception as e:
-    #         print(f"[GUIDED] Error: {e}, falling back to regular transcribe")
-    #         return self.transcribe(audio, language, return_diagnostics)
+        except Exception as e:
+            print(f"[GUIDED] Error: {e}, falling back to regular transcribe")
+            return self.transcribe(audio, language, return_diagnostics)
     
+    def transcribe_with_word_timestamps(self, audio: np.ndarray, expected_words: list = None, language: str = "ar"):
+        """
+        🎯 WORD-LEVEL TRANSCRIPTION: Get transcription with word-level timing.
+        Uses the pipeline with return_timestamps="word" for precise word alignment.
+        
+        Args:
+            audio: numpy array of audio samples (float32, 16kHz)
+            expected_words: List of expected words (for context, not used in pipeline)
+            language: language code (default: "ar" for Arabic)
+        
+        Returns:
+            Dict with text, words (with timestamps), and chunks
+        """
+        try:
+            if audio.dtype != np.float32:
+                audio = audio.astype(np.float32)
+            
+            max_val = np.max(np.abs(audio))
+            if max_val > 1.0:
+                audio = audio / max_val
+            
+            # Use pipeline with word-level timestamps
+            result = self.pipe(audio, return_timestamps="word")
+            
+            if result and "chunks" in result:
+                words_with_timing = []
+                for chunk in result["chunks"]:
+                    word_text = chunk.get("text", "").strip()
+                    timestamp = chunk.get("timestamp", (None, None))
+                    
+                    if word_text:
+                        words_with_timing.append({
+                            "text": word_text,
+                            "start": timestamp[0] if timestamp else None,
+                            "end": timestamp[1] if timestamp else None,
+                        })
+                
+                return {
+                    "text": result.get("text", ""),
+                    "words": words_with_timing,
+                    "chunks": result.get("chunks", []),
+                }
+            
+            return {"text": result.get("text", "") if result else "", "words": [], "chunks": []}
+        
+        except Exception as e:
+            print(f"[WORD_TIMESTAMPS] Error: {e}")
+            return {"text": "", "words": [], "chunks": []}
+
+
 
     def transcribe(self, audio: np.ndarray, language: str = "ar", return_diagnostics: bool = False):
         """

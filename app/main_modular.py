@@ -78,7 +78,7 @@ app.include_router(websocket_router)
 
 model_path = os.getenv(
     "MODEL_PATH", 
-    r"D:\Flutter_Project\Qurani\Cuda_Qurani\backend_cuda_qurani\app\whisper-base-ar-quran"
+    r"D:\Flutter_Project\Qurani\Cuda_Qurani\backend_cuda_qurani\app\whisper-large-v3-turbo-ar-quran"
 )
 whisper_service = WhisperService(model_path=model_path)
 text_aligner = TextAligner()

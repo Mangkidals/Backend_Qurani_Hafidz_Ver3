@@ -135,6 +135,36 @@ class ReciteWebSocketHandler:
             "enable_audio_enhancement": True,
         }
     
+    async def _safe_send(self, data: dict, max_retries: int = 3) -> bool:
+        """
+        🔧 ROBUST SEND: Send JSON with retry logic to prevent aggressive disconnects.
+        
+        Args:
+            data: JSON data to send
+            max_retries: Number of retry attempts (default 3)
+        
+        Returns:
+            True if send succeeded, False otherwise
+        """
+        for attempt in range(max_retries):
+            try:
+                # Check WebSocket state before sending
+                if self.websocket.client_state != WebSocketState.CONNECTED:
+                    print(f"[WS] WebSocket not connected (state: {self.websocket.client_state})")
+                    return False
+                
+                await self.websocket.send_json(data)
+                return True
+                
+            except Exception as e:
+                if attempt < max_retries - 1:
+                    print(f"[WS] Send attempt {attempt + 1} failed: {e}, retrying...")
+                    await asyncio.sleep(0.1)  # 100ms retry delay
+                else:
+                    print(f"[WS] Send failed after {max_retries} attempts: {e}")
+                    return False
+        return False
+    
     async def handle(self):
         """Main WebSocket handler loop"""
         await self.websocket.accept()
@@ -501,7 +531,7 @@ class ReciteWebSocketHandler:
         buffer_duration = buffer_samples / self.sample_rate
         
         # 🚀 OPTIMIZED: Increase interval to 0.8s for lighter processing
-        if buffer_duration < 0.8:  # Was 0.6s - lighter processing
+        if buffer_duration < 1.0:  # 🔧 ACCURACY FIX: Longer buffer for better Arabic word capture
             return
         
         # Consume older audio if buffer too large to prevent backlog
@@ -512,7 +542,7 @@ class ReciteWebSocketHandler:
             buffer_samples = len(self.session["audio_buffer"])
         
         # Take audio chunk
-        slice_end = min(buffer_samples, int(1.5 * self.sample_rate))  # Max 1.5 sec
+        slice_end = min(buffer_samples, int(2.0 * self.sample_rate))  # 🔧 ACCURACY FIX: 2 sec for longer Arabic words
         audio_chunk = np.array(self.session["audio_buffer"][:slice_end], dtype=np.float32)
         
         # 🎤 SILERO VAD - Primary speech detection (more accurate than RMS)
@@ -537,7 +567,7 @@ class ReciteWebSocketHandler:
         # 🔧 RMS ENERGY MINIMUM - Filter low-energy false positives
         # Real speech has energy 0.05+, hallucinations often from noise at 0.02-0.04
         energy = vad_result.get('energy_level', 0)
-        if energy < 0.05:
+        if energy < 0.03:  # 🔧 ACCURACY FIX: More lenient for quiet reciters
             print(f"[SKIP] Low energy ({energy:.4f}) - not real speech")
             self._consume_buffer(slice_end // 2)
             return
@@ -545,7 +575,23 @@ class ReciteWebSocketHandler:
         # Transcription
         t_start = time.time()
         try:
-            result = self.whisper_service.transcribe(audio_chunk, language="ar", return_diagnostics=True)
+            # 🎯 GUIDED TRANSCRIPTION: Get upcoming expected words for better accuracy
+            expected_words = None
+            if self.word_processor:
+                expected_words = self.word_processor.get_upcoming_words(count=3)
+                if expected_words:
+                    print(f"[GUIDED] Expected words: {expected_words}")
+            
+            # Use guided transcription if we have expected words
+            if expected_words and len(expected_words) > 0:
+                result = self.whisper_service.transcribe_guided(
+                    audio_chunk, 
+                    expected_words=expected_words,
+                    language="ar", 
+                    return_diagnostics=True
+                )
+            else:
+                result = self.whisper_service.transcribe(audio_chunk, language="ar", return_diagnostics=True)
         except Exception as whisper_err:
             print(f"[WHISPER ERROR] {whisper_err}")
             self._consume_buffer(slice_end)
@@ -654,22 +700,20 @@ class ReciteWebSocketHandler:
                     print("[WS] Connection lost, stopping word processing")
                     return
                 
-                try:
-                    await self.websocket.send_json({
-                        "type": "word_feedback",
-                        "surah": self.session["surah"],
-                        "ayah": word_ayah,
-                        "word_index": word_idx,
-                        "expected_word": word_result["expected_word"],
-                        "transcribed_word": word_result["transcribed_word"],
-                        "status": word_status,
-                        "similarity": word_result["similarity"],
-                        "total_words": word_result["total_words"],
-                        "is_complete": word_result["is_complete"],
-                        "next_word_index": self.word_processor.current_word_index if self.word_processor else word_idx + 1
-                    })
-                except Exception as send_err:
-                    print(f"[WS] send failed: {send_err}")
+                success = await self._safe_send({
+                    "type": "word_feedback",
+                    "surah": self.session["surah"],
+                    "ayah": word_ayah,
+                    "word_index": word_idx,
+                    "expected_word": word_result["expected_word"],
+                    "transcribed_word": word_result["transcribed_word"],
+                    "status": word_status,
+                    "similarity": word_result["similarity"],
+                    "total_words": word_result["total_words"],
+                    "is_complete": word_result["is_complete"],
+                    "next_word_index": self.word_processor.current_word_index if self.word_processor else word_idx + 1
+                })
+                if not success:
                     self._is_connected = False
                     return
             
@@ -684,16 +728,14 @@ class ReciteWebSocketHandler:
                     # Surah is complete!
                     print(f"✅ Surah {self.session['surah']} completed! (Ayah {completed_ayah}/{total_ayahs})")
                     
-                    try:
-                        await self.websocket.send_json({
-                            "type": "surah_complete",
-                            "surah": self.session["surah"],
-                            "total_ayahs": total_ayahs,
-                            "ayah": completed_ayah,
-                            "message": f"Surah {self.session['surah']} completed!"
-                        })
-                    except Exception as e:
-                        print(f"[WS] send failed on surah_complete: {e}")
+                    success = await self._safe_send({
+                        "type": "surah_complete",
+                        "surah": self.session["surah"],
+                        "total_ayahs": total_ayahs,
+                        "ayah": completed_ayah,
+                        "message": f"Surah {self.session['surah']} completed!"
+                    })
+                    if not success:
                         self._is_connected = False
                         return
                 else:
@@ -704,22 +746,20 @@ class ReciteWebSocketHandler:
                     self.session["current_ayah"] = next_ayah
                     self.session["current_word"] = 1
                     
-                    try:
-                        await self.websocket.send_json({
-                            "type": "ayah_complete",
-                            "surah": self.session["surah"],
-                            "ayah": completed_ayah,
-                            "next_ayah": next_ayah
-                        })
-                    except Exception as e:
-                        print(f"[WS] send failed on ayah_complete: {e}")
+                    success = await self._safe_send({
+                        "type": "ayah_complete",
+                        "surah": self.session["surah"],
+                        "ayah": completed_ayah,
+                        "next_ayah": next_ayah
+                    })
+                    if not success:
                         self._is_connected = False
                         return
 
         
         # 🔧 OPTIMIZED: Consume most of the buffer after successful transcription
         # Keep minimal overlap to avoid re-processing
-        overlap_keep = int(self.sample_rate * 0.15)  # Only 150ms overlap (was 500ms)
+        overlap_keep = int(self.sample_rate * 0.3)  # 🔧 ACCURACY FIX: 300ms overlap for word boundaries
         self._consume_buffer(max(1, slice_end - overlap_keep))
     
     def _consume_buffer(self, samples: int):

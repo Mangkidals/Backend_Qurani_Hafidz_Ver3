@@ -43,6 +43,40 @@ class WordProcessor:
             return None
         # Return last 2-3 words as context
         return " ".join(self.previous_words[-3:])
+    
+    def get_upcoming_words(self, count: int = 3) -> list:
+        """
+        🎯 GUIDED TRANSCRIPTION: Get upcoming expected words for Whisper prompt.
+        
+        This helps Whisper know what vocabulary to expect, improving accuracy.
+        
+        Args:
+            count: Number of upcoming words to return (default 3)
+        
+        Returns:
+            List of upcoming expected words
+        """
+        upcoming = []
+        
+        # Get words from current position in current ayah
+        if self.reference_words:
+            for i in range(self.current_word_index, min(self.current_word_index + count, len(self.reference_words))):
+                word = self.reference_words[i]
+                if not self.is_ayah_marker(word):
+                    upcoming.append(word)
+        
+        # If we need more words and have more ayahs cached, get from next ayah
+        if len(upcoming) < count and self.all_ayah_words:
+            next_ayah = self.current_ayah + 1
+            if next_ayah in self.all_ayah_words:
+                next_words = self.all_ayah_words[next_ayah]
+                for word in next_words:
+                    if len(upcoming) >= count:
+                        break
+                    if not self.is_ayah_marker(word):
+                        upcoming.append(word)
+        
+        return upcoming
 
         
     def set_ayah_words_from_flutter(self, ayah_words_map: Dict[int, List[str]]):
@@ -182,7 +216,7 @@ class WordProcessor:
         # 
         # 🔧 CONSERVATIVE: Only skip if look-ahead is SIGNIFICANTLY better
         # to avoid false skips when transcription is just noise
-        if best_similarity < 0.25:
+        if best_similarity < 0.35:  # 🔧 ACCURACY FIX: Trigger look-ahead more often
             for ahead in range(1, self.look_ahead_count + 1):
                 look_index = self.current_word_index + ahead
                 if look_index < len(self.reference_words):
@@ -193,7 +227,7 @@ class WordProcessor:
                     # 1. Similarity is SIGNIFICANTLY better (>0.03 improvement)
                     # 2. AND look-ahead similarity is at least 0.15 (looser match)
                     improvement = look_result["similarity"] - best_similarity
-                    if improvement > 0.20 and look_result["similarity"] >= 0.45:
+                    if improvement > 0.15 and look_result["similarity"] >= 0.35:  # 🔧 ACCURACY FIX: More sensitive look-ahead
                         best_similarity = look_result["similarity"]
                         best_match_index = look_index
                         best_result = look_result

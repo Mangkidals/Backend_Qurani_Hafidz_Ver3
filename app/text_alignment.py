@@ -12,6 +12,121 @@ _ENV_FILE = Path(__file__).parent.parent / ".env"
 if _ENV_FILE.exists():
     load_dotenv(_ENV_FILE)
 
+# 🎯 PHONETIC ARABIC SIMILARITY MAP
+# Letters that sound similar and are often confused by ASR
+ARABIC_PHONETIC_GROUPS = {
+    # Hamza variations - all variations of glottal stop
+    'hamza': ['ء', 'أ', 'إ', 'آ', 'ئ', 'ؤ'],
+    
+    # Ta variations - ta marbuta often sounds like ha
+    'ta_marbuta': ['ة', 'ه', 'ت'],
+    
+    # Alif variations - alif sounds
+    'alif': ['ا', 'ى', 'آ', 'أ', 'إ'],
+    
+    # Emphatic vs non-emphatic pairs
+    'emphatic_t': ['ط', 'ت'],  # Ta vs empathetic Ta
+    'emphatic_s': ['ص', 'س'],  # Sin vs empathetic Sad
+    'emphatic_d': ['ض', 'د'],  # Dal vs empathetic Dhad
+    'emphatic_z': ['ظ', 'ز', 'ذ'],  # Zay vs Dha vs Thal
+    
+    # Throat letters - commonly confused
+    'throat': ['ع', 'ء', 'ح', 'ه'],
+    
+    # Similar sounding fricatives
+    'sibilants': ['س', 'ث', 'ص'],
+    'fricatives': ['ش', 'ج'],
+    
+    # Waw and Ya variations
+    'waw_ya': ['و', 'ؤ'],
+    'ya_variations': ['ي', 'ى', 'ئ'],
+}
+
+# Build reverse lookup: letter -> group name
+ARABIC_PHONETIC_LOOKUP = {}
+for group_name, letters in ARABIC_PHONETIC_GROUPS.items():
+    for letter in letters:
+        if letter not in ARABIC_PHONETIC_LOOKUP:
+            ARABIC_PHONETIC_LOOKUP[letter] = []
+        ARABIC_PHONETIC_LOOKUP[letter].append(group_name)
+
+
+def phonetic_char_similarity(char1: str, char2: str) -> float:
+    """
+    Calculate phonetic similarity between two Arabic characters.
+    Returns 1.0 for identical, 0.7-0.9 for phonetically similar, 0.0 for different.
+    """
+    if char1 == char2:
+        return 1.0
+    
+    # Check if they belong to the same phonetic group
+    groups1 = set(ARABIC_PHONETIC_LOOKUP.get(char1, []))
+    groups2 = set(ARABIC_PHONETIC_LOOKUP.get(char2, []))
+    
+    common_groups = groups1 & groups2
+    
+    if common_groups:
+        # Characters are phonetically similar
+        # Score based on group type
+        if 'hamza' in common_groups or 'alif' in common_groups:
+            return 0.95  # Hamza/Alif variations are very similar
+        if 'ta_marbuta' in common_groups:
+            return 0.90  # Ta marbuta often sounds like ha
+        if any(g.startswith('emphatic') for g in common_groups):
+            return 0.80  # Emphatic pairs are somewhat similar
+        if 'throat' in common_groups:
+            return 0.75  # Throat letters can be confused
+        if 'ya_variations' in common_groups or 'waw_ya' in common_groups:
+            return 0.85  # Ya/Waw variations
+        return 0.70  # Other phonetic similarities
+    
+    return 0.0  # No phonetic similarity
+
+
+def calculate_phonetic_similarity(str1: str, str2: str) -> float:
+    """
+    Calculate similarity between two Arabic strings using phonetic matching.
+    This is more tolerant than SequenceMatcher for ASR output.
+    """
+    if not str1 or not str2:
+        return 0.0
+    
+    if str1 == str2:
+        return 1.0
+    
+    # Use dynamic programming for phonetic alignment
+    len1, len2 = len(str1), len(str2)
+    
+    # Edge case: very different lengths suggest low similarity
+    length_ratio = min(len1, len2) / max(len1, len2)
+    if length_ratio < 0.5:
+        # Fall back to standard SequenceMatcher for very different lengths
+        return SequenceMatcher(None, str1, str2).ratio()
+    
+    # Compute phonetic similarity using character-by-character comparison
+    matches = 0
+    partial_matches = 0
+    
+    # Simple approach: compare character by character for similar length strings
+    min_len = min(len1, len2)
+    for i in range(min_len):
+        char_sim = phonetic_char_similarity(str1[i], str2[i])
+        if char_sim == 1.0:
+            matches += 1
+        elif char_sim > 0:
+            partial_matches += char_sim
+    
+    # Calculate weighted similarity
+    total_positions = max(len1, len2)
+    similarity = (matches + partial_matches) / total_positions
+    
+    # Boost score if standard SequenceMatcher also gives high score
+    seq_similarity = SequenceMatcher(None, str1, str2).ratio()
+    
+    # Return the higher of phonetic or sequence matching
+    return max(similarity, seq_similarity)
+
+
 class TextAligner:
     def __init__(self):
         """Initialize text aligner for Arabic Quran text"""
@@ -25,6 +140,10 @@ class TextAligner:
         }
         
         self.cache = {}  # Cache for surah data
+        
+        # 🎯 Enable phonetic matching for Quran
+        self.use_phonetic_matching = True
+
     
     async def _load_surah_from_supabase(self, surah_number: int) -> List[Dict]:
         """Load surah data from Supabase words table (per word, grouped by ayah)"""
@@ -196,12 +315,29 @@ class TextAligner:
         text = ' '.join(text.split())
         return text.strip()
     
-    def calculate_similarity(self, str1: str, str2: str, use_loose: bool = False) -> float:
-        """Calculate similarity ratio between two strings"""
+    def calculate_similarity(self, str1: str, str2: str, use_loose: bool = False, use_phonetic: bool = None) -> float:
+        """Calculate similarity ratio between two strings
+        
+        Args:
+            str1: First string to compare
+            str2: Second string to compare
+            use_loose: If True, normalize letter variations
+            use_phonetic: If True/None with phonetic enabled, use phonetic matching
+        
+        Returns:
+            Similarity score between 0.0 and 1.0
+        """
         mode = "loose" if use_loose else "strict"
         str1_normalized = self.normalize_arabic(str1, mode=mode)
         str2_normalized = self.normalize_arabic(str2, mode=mode)
-        return SequenceMatcher(None, str1_normalized, str2_normalized).ratio()
+        
+        # 🎯 Use phonetic matching for better Arabic ASR accuracy
+        should_use_phonetic = use_phonetic if use_phonetic is not None else self.use_phonetic_matching
+        
+        if should_use_phonetic:
+            return calculate_phonetic_similarity(str1_normalized, str2_normalized)
+        else:
+            return SequenceMatcher(None, str1_normalized, str2_normalized).ratio()
     
     async def get_surah_verses(self, surah_number: int) -> List[Dict]:
         """Get verses for a specific surah"""
@@ -335,8 +471,8 @@ class TextAligner:
                         "normalized_match": True
                     }
                 
-                # Similarity check
-                sim = SequenceMatcher(None, trans_word, exp_norm).ratio()
+                # Similarity check - use phonetic matching
+                sim = calculate_phonetic_similarity(trans_word, exp_norm)
                 if sim > best_similarity:
                     best_similarity = sim
                     best_trans = trans_word
@@ -369,16 +505,16 @@ class TextAligner:
                     "normalized_match": False
                 }
         
-        # Calculate similarity if not already computed
+        # Calculate similarity if not already computed - use phonetic matching
         if similarity is None:
-            similarity = SequenceMatcher(None, trans_norm, exp_norm).ratio()
+            similarity = calculate_phonetic_similarity(trans_norm, exp_norm)
         
         # Determine status based on threshold
         # 🔧 BALANCED: Not too strict, not too loose
         # Prevents noise from matching, but tolerant of Whisper errors
-        if similarity >= 0.45:  # ⬆️ Raised from 0.40 - More reliable "correct"
+        if similarity >= 0.35:  # 🔧 ACCURACY FIX: More tolerant of Whisper variations
             status = "correct"
-        elif similarity >= 0.25:  # ⬆️ Raised from 0.15 - Prevents noise from matching
+        elif similarity >= 0.18:  # 🔧 ACCURACY FIX: Wider "close" range for Arabic
             status = "close"  # Hampir benar, tetap advance, warna hijau
         else:
             status = "incorrect"
