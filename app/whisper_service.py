@@ -50,7 +50,7 @@ class WhisperService:
         
         print("="*60)
         
-        # Resolve model path/id: prefer local directory if provided and contains weights, else use env MODEL_ID (default Tarteel)
+        # Resolve model path/id: prefer local directory if provided and contains weights
         local_dir = model_path if (model_path and os.path.isdir(model_path)) else None
         has_safetensors = False
         has_pt = False
@@ -58,14 +58,29 @@ class WhisperService:
             has_safetensors = os.path.isfile(os.path.join(local_dir, "model.safetensors"))
             has_pt = os.path.isfile(os.path.join(local_dir, "pytorch_model.bin"))
         
+        # 🔴 CRITICAL FIX: Don't silently fallback to whisper-base!
+        # If local model path is specified but weights are missing, RAISE ERROR
         if local_dir and not (has_safetensors or has_pt):
-            print(f"Local model directory found but no weights present (model.safetensors or pytorch_model.bin missing): {local_dir}")
-            resolved = os.getenv("MODEL_ID", "tarteel-ai/whisper-base-ar-quran")
-        else:
-            resolved = local_dir or os.getenv("MODEL_ID", "tarteel-ai/whisper-base-ar-quran")
+            error_msg = (
+                f"🚨 CRITICAL: Model weights not found in {local_dir}!\n"
+                f"   Expected: model.safetensors or pytorch_model.bin\n"
+                f"   Please download the model first using:\n"
+                f"   huggingface-cli download tarteel-ai/whisper-large-v3-turbo-ar-quran --local-dir {local_dir}"
+            )
+            print(error_msg)
+            raise RuntimeError(error_msg)
+        
+        # Use local dir if available, otherwise fallback to MODEL_ID env or default LARGE model
+        resolved = local_dir or os.getenv("MODEL_ID", "tarteel-ai/whisper-large-v3-turbo-ar-quran")
         
         self.model_id = resolved
-        print(f"Loading HuggingFace Whisper model: {self.model_id}")
+        print("=" * 60)
+        print(f"🎯 LOADING MODEL: {self.model_id}")
+        if "large" in self.model_id.lower():
+            print("✅ Using LARGE model (recommended for accuracy)")
+        elif "base" in self.model_id.lower():
+            print("⚠️  WARNING: Using BASE model (lower accuracy)")
+        print("=" * 60)
         
         # [*] Step 2: Initialize model and processor
         print(f"[DOWN] Loading model from: {self.model_id}")
@@ -257,17 +272,20 @@ class WhisperService:
                     # Use up to 3 upcoming words as context
                     prompt_text = " ".join(expected_words[:3])
                     
-                    # � DISABLED: HuggingFace Whisper doesn't support prompt_ids like OpenAI Whisper
-                    # The phonetic matching in text_alignment.py provides similar benefit
-                    # token_list = self.processor.tokenizer.encode(prompt_text, add_special_tokens=False)
-                    # if token_list and len(token_list) > 0:
-                    #     prompt_ids = torch.tensor([token_list], dtype=torch.long, device=self.device)
-                    #     generation_kwargs["prompt_ids"] = prompt_ids
+                    # 🔧 FIX: Enable guided prompting using decoder_input_ids
+                    # This helps Whisper know what vocabulary to expect
+                    token_list = self.processor.tokenizer.encode(prompt_text, add_special_tokens=False)
+                    if token_list and len(token_list) > 0:
+                        # Prepend with decoder_start_token_id for proper generation
+                        decoder_start = [self.model.config.decoder_start_token_id] if hasattr(self.model.config, 'decoder_start_token_id') else []
+                        full_prompt = decoder_start + token_list
+                        prompt_ids = torch.tensor([full_prompt], dtype=torch.long, device=self.device)
+                        generation_kwargs["decoder_input_ids"] = prompt_ids
+                        print(f"[GUIDED] ✅ Prompting with: '{prompt_text[:30]}...' ({len(token_list)} tokens)")
                     
                     prompt_used = prompt_text
-                    print(f"[GUIDED] Context: '{prompt_text[:20]}...' (phonetic matching active)")
                 except Exception as prompt_err:
-                    print(f"[GUIDED] Context error: {prompt_err}")
+                    print(f"[GUIDED] ⚠️ Context error (falling back to unprompted): {prompt_err}")
 
             with torch.no_grad():
                 output = self.model.generate(features, **generation_kwargs)

@@ -32,7 +32,7 @@ class WordProcessor:
         # 🎯 TARTEEL-STYLE: Context tracking for better accuracy
         self.previous_words = []  # Last N successfully transcribed words
         self.context_size = 3  # Remember last 3 words for context
-        self.look_ahead_count = 0  # Look ahead 2 words if current doesn't match
+        self.look_ahead_count = 2  # 🔧 FIX: Was 0 (disabled!) - Look ahead 2 words if current doesn't match
     
     def get_previous_context(self) -> str:
         """

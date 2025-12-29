@@ -40,6 +40,15 @@ ARABIC_PHONETIC_GROUPS = {
     # Waw and Ya variations
     'waw_ya': ['و', 'ؤ'],
     'ya_variations': ['ي', 'ى', 'ئ'],
+    
+    # 🔧 NEW: Commonly confused pairs (was MISSING!)
+    'velar_stops': ['ق', 'ك'],      # Qaf/Kaf - very commonly confused
+    'liquids': ['ر', 'ل'],          # Ra/Lam - commonly confused by ASR
+    'pharyngeals': ['خ', 'ح', 'ه'], # Throat fricatives
+    'uvulars': ['غ', 'خ'],          # Back of throat
+    'labials': ['ب', 'م'],          # Lip sounds
+    'dentals': ['ت', 'ث', 'ط'],     # Dental sounds
+    'nasals': ['ن', 'م'],           # Nasal sounds
 }
 
 # Build reverse lookup: letter -> group name
