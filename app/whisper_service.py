@@ -105,19 +105,22 @@ class WhisperService:
             print(f"[OK] Model ready on {self.device}")
             
             # [*] SPEED OPTIMIZATION 1: BetterTransformer (Flash Attention)
-            try:
-                self.model = self.model.to_bettertransformer()
-                print("[SPEED] BetterTransformer enabled (+30% faster)")
-            except Exception as bt_err:
-                print(f"[INFO] BetterTransformer not available: {bt_err}")
+            # 🚫 DISABLED: BetterTransformer can corrupt ASR output like torch.compile
+            # try:
+            #     self.model = self.model.to_bettertransformer()
+            #     print("[SPEED] BetterTransformer enabled (+30% faster)")
+            # except Exception as bt_err:
+            #     print(f"[INFO] BetterTransformer not available: {bt_err}")
             
             # [*] SPEED OPTIMIZATION 2: torch.compile (PyTorch 2.0+)
-            if hasattr(torch, 'compile') and self.device.startswith('cuda'):
-                try:
-                    self.model = torch.compile(self.model, mode="reduce-overhead")
-                    print("[SPEED] torch.compile enabled (+50% faster after warmup)")
-                except Exception as compile_err:
-                    print(f"[INFO] torch.compile not available: {compile_err}")
+            # 🚫 DISABLED: torch.compile wraps model in 'OptimizedModule' which breaks
+            # ASR pipeline, causing garbage output like "Lَاقَدَها" (Latin + Arabic mix)
+            # if hasattr(torch, 'compile') and self.device.startswith('cuda'):
+            #     try:
+            #         self.model = torch.compile(self.model, mode="reduce-overhead")
+            #         print("[SPEED] torch.compile enabled (+50% faster after warmup)")
+            #     except Exception as compile_err:
+            #         print(f"[INFO] torch.compile not available: {compile_err}")
             
         except RuntimeError as e:
             if "CUDA" in str(e) or "out of memory" in str(e).lower():
@@ -146,28 +149,28 @@ class WhisperService:
         self.tokenizer = self.processor.tokenizer
         self.feature_extractor = self.processor.feature_extractor
         self.sampling_rate = getattr(self.feature_extractor, "sampling_rate", 16000)
+        
+        # 🎯 RESTORED: These parameters ARE needed for accurate Arabic output
         self.forced_decoder_ids = self.processor.get_decoder_prompt_ids(language="arabic", task="transcribe")
 
         generation_config = self.model.generation_config
         generation_config.forced_decoder_ids = self.forced_decoder_ids
         generation_config.temperature = 0.0
         generation_config.do_sample = False
-        generation_config.condition_on_previous_text = False  # 🔧 REVERTED: True causes hallucination
-        generation_config.no_repeat_ngram_size = 2
-        generation_config.suppress_tokens = self._build_token_suppression_list()
-
-        # [*] SPEED OPTIMIZATION 3: Optimized generation parameters
+        generation_config.condition_on_previous_text = False
+        generation_config.no_repeat_ngram_size = 3  # Prevent repetition
+        
+        # Generation kwargs for transcription
         self.generation_kwargs = {
             "forced_decoder_ids": self.forced_decoder_ids,
-            "max_new_tokens": 64,  # ⚡ Reduced from 128 (faster, sufficient for word-by-word)
+            "max_new_tokens": 128,
             "temperature": 0.0,
             "do_sample": False,
-            "no_repeat_ngram_size": 2,
-            "condition_on_previous_text": False,  # 🔧 REVERTED: True causes hallucination when silence
-            "return_dict_in_generate": True,
-            "output_scores": False,  # ⚡ Disabled (saves memory, faster)
+            "no_repeat_ngram_size": 3,
+            "condition_on_previous_text": False,
+            # Note: language/task handled via forced_decoder_ids
         }
-        print("[SPEED] Optimized generation parameters applied")
+        print("[CONFIG] Restored working config with forced_decoder_ids for Arabic")
 
         # [*] Step 3: Create pipeline
         print(f"[+] Creating ASR pipeline on {self.device}...")
@@ -177,18 +180,20 @@ class WhisperService:
 
         
         try:
+            # 🎯 Pipeline with restored generate_kwargs for accuracy
             self.pipe = pipeline(
                 "automatic-speech-recognition",
                 model=self.model,
                 tokenizer=self.tokenizer,
                 feature_extractor=self.feature_extractor,
+                torch_dtype=self.torch_dtype,
                 chunk_length_s=30,
+                stride_length_s=5,
                 batch_size=batch_size,
                 device=self.device_index,
-                generate_kwargs=self.generation_kwargs,
-                ignore_warning=True,
+                generate_kwargs=self.generation_kwargs,  # Restored for accuracy
             )
-            print(f"[OK] Pipeline created (batch_size={batch_size})")
+            print(f"[OK] Pipeline created (batch={batch_size}, stride=5s, forced_decoder=Arabic)")
             
         except Exception as e:
             print(f"[X] Pipeline creation error: {e}")
@@ -204,10 +209,10 @@ class WhisperService:
                     tokenizer=self.tokenizer,
                     feature_extractor=self.feature_extractor,
                     chunk_length_s=30,
+                    stride_length_s=5,
                     batch_size=batch_size,
                     device=self.device_index,
-                    generate_kwargs=self.generation_kwargs,
-                    ignore_warning=True,
+                    generate_kwargs=self.generation_kwargs,  # Same as main pipeline
                 )
                 print(f"[OK] Pipeline created on CPU (fallback)")
             else:
@@ -256,88 +261,35 @@ class WhisperService:
             if max_val > 1.0:
                 audio = audio / max_val
 
-            processed = self.processor(audio, sampling_rate=self.sampling_rate, return_tensors="pt")
-            features = processed.get("input_features")
-            if features is None:
-                return self._format_response(None, {"rejected_reason": "no_features"}, return_diagnostics)
-
-            features = features.to(self.device, dtype=self.torch_dtype)
+            # 🎯 SIMPLIFIED: Model is fine-tuned for Quran, no guided prompting needed
+            # Just call regular transcribe - the model knows Quranic vocabulary already
+            if expected_words:
+                print(f"[GUIDED] Ignoring prompt (model already fine-tuned): '{' '.join(expected_words[:3])}...'")
             
-            # 🎯 GUIDED: Create prompt from expected words
-            generation_kwargs = self.generation_kwargs.copy()
-            prompt_used = None
-            
-            if expected_words and len(expected_words) > 0:
-                try:
-                    # Use up to 3 upcoming words as context
-                    prompt_text = " ".join(expected_words[:3])
-                    
-                    # 🔧 FIX: Enable guided prompting using decoder_input_ids
-                    # This helps Whisper know what vocabulary to expect
-                    token_list = self.processor.tokenizer.encode(prompt_text, add_special_tokens=False)
-                    if token_list and len(token_list) > 0:
-                        # Prepend with decoder_start_token_id for proper generation
-                        decoder_start = [self.model.config.decoder_start_token_id] if hasattr(self.model.config, 'decoder_start_token_id') else []
-                        full_prompt = decoder_start + token_list
-                        prompt_ids = torch.tensor([full_prompt], dtype=torch.long, device=self.device)
-                        generation_kwargs["decoder_input_ids"] = prompt_ids
-                        print(f"[GUIDED] ✅ Prompting with: '{prompt_text[:30]}...' ({len(token_list)} tokens)")
-                    
-                    prompt_used = prompt_text
-                except Exception as prompt_err:
-                    print(f"[GUIDED] ⚠️ Context error (falling back to unprompted): {prompt_err}")
-
-            with torch.no_grad():
-                output = self.model.generate(features, **generation_kwargs)
-
-            decoded = self.processor.batch_decode(output.sequences, skip_special_tokens=True)
-            text = decoded[0].strip() if decoded else ""
+            # Use simple pipeline call
+            result = self.pipe(audio)
+            text = result.get("text", "").strip() if isinstance(result, dict) else str(result).strip()
 
             if not text:
-                return self._format_response(None, {"rejected_reason": "empty", "guided": prompt_used is not None}, return_diagnostics)
+                return self._format_response(None, {"rejected_reason": "empty"}, return_diagnostics)
 
-            # Build diagnostics
             diagnostics = {
-                "avg_logprob": self._compute_avg_logprob(output),
+                "avg_logprob": None,
                 "compression_ratio": self._compute_compression_ratio(text),
-                "no_speech_prob": self._compute_no_speech_prob(output),
+                "no_speech_prob": None,
                 "length": len(text),
                 "arabic_ratio": self._calc_arabic_ratio(text),
                 "repetition_ratio": self._calc_repetition_ratio(text),
-                "guided": prompt_used is not None,
-                "prompt": prompt_used,
+                "guided": False,  # Not actually using guidance anymore
+                "prompt": None,
                 "rejected_reason": None,
             }
 
-            # Apply standard validation (but more lenient for guided)
-            avg_logprob = diagnostics["avg_logprob"]
-            guided_logprob_threshold = self.logprob_threshold - 0.3  # More lenient when guided
-            if avg_logprob is not None and avg_logprob < guided_logprob_threshold:
-                diagnostics["rejected_reason"] = "low_logprob"
-                diagnostics["raw_text"] = text
-                if self._should_fallback(diagnostics):
-                    diagnostics["fallback_used"] = True
-                    return self._format_response(text, diagnostics, return_diagnostics)
-                return self._format_response(None, diagnostics, return_diagnostics)
-
-            # Compression check (more lenient for Arabic Quran with tashkeel)
-            compression_ratio = diagnostics["compression_ratio"]
-            if compression_ratio is not None and compression_ratio > 3.5:  # Higher for guided
-                diagnostics["rejected_reason"] = "high_compression"
-                diagnostics["raw_text"] = text
-                return self._format_response(text, diagnostics, return_diagnostics)  # Still return text
-
-            # No speech check
-            no_speech_prob = diagnostics["no_speech_prob"]
-            if no_speech_prob is not None and no_speech_prob > self.no_speech_threshold:
-                diagnostics["rejected_reason"] = "no_speech"
-                return self._format_response(None, diagnostics, return_diagnostics)
-
-            # Arabic ratio check (more lenient for guided)
-            if diagnostics["arabic_ratio"] < 0.3:  # Lower threshold for guided
+            # Basic validation
+            if diagnostics["arabic_ratio"] < 0.3:
                 diagnostics["rejected_reason"] = "non_arabic"
                 diagnostics["raw_text"] = text
-                return self._format_response(text, diagnostics, return_diagnostics)  # Still return
+                return self._format_response(None, diagnostics, return_diagnostics)
 
             return self._format_response(text, diagnostics, return_diagnostics)
         
@@ -416,26 +368,17 @@ class WhisperService:
             if max_val > 1.0:
                 audio = audio / max_val
 
-            processed = self.processor(audio, sampling_rate=self.sampling_rate, return_tensors="pt")
-            features = processed.get("input_features")
-            if features is None:
-                return None
-
-            features = features.to(self.device, dtype=self.torch_dtype)
-
-            with torch.no_grad():
-                output = self.model.generate(features, **self.generation_kwargs)
-
-            decoded = self.processor.batch_decode(output.sequences, skip_special_tokens=True)
-            text = decoded[0].strip() if decoded else ""
+            # 🎯 SIMPLE PIPELINE CALL per naazimsnh02 docs
+            result = self.pipe(audio)
+            text = result.get("text", "").strip() if isinstance(result, dict) else str(result).strip()
 
             diagnostics = {
-                "avg_logprob": self._compute_avg_logprob(output),
-                "compression_ratio": None,
-                "no_speech_prob": self._compute_no_speech_prob(output),
-                "length": len(text),
-                "arabic_ratio": 0.0,
-                "repetition_ratio": 0.0,
+                "avg_logprob": None,  # Not available from pipeline
+                "compression_ratio": self._compute_compression_ratio(text) if text else None,
+                "no_speech_prob": None,
+                "length": len(text) if text else 0,
+                "arabic_ratio": self._calc_arabic_ratio(text) if text else 0,
+                "repetition_ratio": self._calc_repetition_ratio(text) if text else 0,
                 "rejected_reason": None,
             }
 
@@ -443,48 +386,10 @@ class WhisperService:
                 diagnostics["rejected_reason"] = "empty_transcription"
                 return self._format_response(None, diagnostics, return_diagnostics)
 
-            diagnostics["compression_ratio"] = self._compute_compression_ratio(text)
-            diagnostics["arabic_ratio"] = self._calc_arabic_ratio(text)
-            diagnostics["repetition_ratio"] = self._calc_repetition_ratio(text)
-
-            avg_logprob = diagnostics["avg_logprob"]
-            if avg_logprob is not None and avg_logprob < self.logprob_threshold:
-                diagnostics["rejected_reason"] = "low_logprob"
-                diagnostics["raw_text"] = text
-                if self._should_fallback(diagnostics):
-                    diagnostics["fallback_used"] = True
-                    return self._format_response(text, diagnostics, return_diagnostics)
-                return self._format_response(None, diagnostics, return_diagnostics)
-
-            compression_ratio = diagnostics["compression_ratio"]
-            if compression_ratio is not None and compression_ratio > self.compression_ratio_threshold:
-                diagnostics["rejected_reason"] = "high_compression"
-                diagnostics["raw_text"] = text
-                if self._should_fallback(diagnostics):
-                    diagnostics["fallback_used"] = True
-                    return self._format_response(text, diagnostics, return_diagnostics)
-                return self._format_response(None, diagnostics, return_diagnostics)
-
-            no_speech_prob = diagnostics["no_speech_prob"]
-            if no_speech_prob is not None and no_speech_prob > self.no_speech_threshold:
-                diagnostics["rejected_reason"] = "no_speech"
-                diagnostics["raw_text"] = text
-                return self._format_response(None, diagnostics, return_diagnostics)
-
+            # Basic validation only
             if diagnostics["arabic_ratio"] < self.min_arabic_ratio:
                 diagnostics["rejected_reason"] = "non_arabic"
                 diagnostics["raw_text"] = text
-                if self._should_fallback(diagnostics):
-                    diagnostics["fallback_used"] = True
-                    return self._format_response(text, diagnostics, return_diagnostics)
-                return self._format_response(None, diagnostics, return_diagnostics)
-
-            if diagnostics["repetition_ratio"] >= self.max_repetition_ratio:
-                diagnostics["rejected_reason"] = "repetitive"
-                diagnostics["raw_text"] = text
-                if self._should_fallback(diagnostics):
-                    diagnostics["fallback_used"] = True
-                    return self._format_response(text, diagnostics, return_diagnostics)
                 return self._format_response(None, diagnostics, return_diagnostics)
 
             return self._format_response(text, diagnostics, return_diagnostics)

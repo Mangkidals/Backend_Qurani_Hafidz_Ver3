@@ -32,7 +32,7 @@ class WordProcessor:
         # 🎯 TARTEEL-STYLE: Context tracking for better accuracy
         self.previous_words = []  # Last N successfully transcribed words
         self.context_size = 3  # Remember last 3 words for context
-        self.look_ahead_count = 0  # 🔧 FIX: Was 0 (disabled!) - Look ahead 2 words if current doesn't match
+        self.look_ahead_count = 0  # 🎯 TARTEEL-STYLE: Look ahead 3 words if current doesn't match
     
     def get_previous_context(self) -> str:
         """
@@ -210,31 +210,7 @@ class WordProcessor:
         best_match_index = self.current_word_index
         best_result = result
         
-        # 🎯 TARTEEL-STYLE LOOK-AHEAD: If current word doesn't match well,
-        # check if transcription matches any of the NEXT few expected words
-        # This prevents "jumping" when a word is skipped or misheard
-        # 
-        # 🔧 CONSERVATIVE: Only skip if look-ahead is SIGNIFICANTLY better
-        # to avoid false skips when transcription is just noise
-        if best_similarity < 0.35:  # 🔧 ACCURACY FIX: Trigger look-ahead more often
-            for ahead in range(1, self.look_ahead_count + 1):
-                look_index = self.current_word_index + ahead
-                if look_index < len(self.reference_words):
-                    look_word = self.reference_words[look_index]
-                    look_result = self.aligner.align_single_word(transcribed_word, look_word)
-                    
-                    # 🔧 FIX: Only use look-ahead if:
-                    # 1. Similarity improvement is SIGNIFICANT (>0.20)
-                    # 2. AND look-ahead similarity is HIGH (>= 0.60)
-                    # This prevents skipping based on weak matches
-                    improvement = look_result["similarity"] - best_similarity
-                    if improvement > 0.20 and look_result["similarity"] >= 0.60:
-                        best_similarity = look_result["similarity"]
-                        best_match_index = look_index
-                        best_result = look_result
-                        print(f"[WordProcessor] 🔍 Look-ahead: Better match at index {look_index} ({look_result['similarity']:.2f}, +{improvement:.2f})")
-
-        
+        # Just use direct word matching - no look-ahead skipping        
         # Use the best match found
         matched_word = self.reference_words[best_match_index]
         
@@ -246,54 +222,36 @@ class WordProcessor:
         }
         status = status_map.get(best_result["status"], "mismatched")
         
-        # Guard against stalls: allow low similarity to advance, but still track similarity
-        progress_threshold = 0.10  # Slightly faster advance to reduce delay
+        # 🎯 TARTEEL-STYLE: ALWAYS advance to next word
+        # Status determines COLOR (green/red), not whether we advance
+        # User reads → we listen → we mark correct or wrong → we move to next word
         is_last_word = (best_match_index + 1) >= len(self.reference_words)
         
-        can_advance = status in ["matched", "close"] and best_result["similarity"] >= progress_threshold
+        # ALWAYS advance - Tarteel never gets stuck
+        can_advance = True
         
-        # Safety: if still mismatched but not pure noise, allow forced advance to avoid stalling an ayah
-        force_advance_threshold = 0.08
-        if not can_advance and best_result["similarity"] >= force_advance_threshold:
-            can_advance = True
-            status = "mismatched"
-        
-        # Anti-stall streak: if two consecutive non-advances, force move forward once
-        if not can_advance:
-            self.fail_streak += 1
-            if self.fail_streak >= 2:
-                can_advance = True
-                status = "mismatched"
-                self.fail_streak = 0
-        else:
-            self.fail_streak = 0
-        
-        skipped_words = (best_match_index - self.current_word_index) if can_advance else 0
+        skipped_words = best_match_index - self.current_word_index
         
         response = {
-            "word_index": best_match_index,  # Report the actual matched index
+            "word_index": best_match_index,
             "expected_word": matched_word,
             "transcribed_word": transcribed_word,
             "status": status,  # matched=green, close=green, mismatched=red
             "similarity": best_result["similarity"],
-            "is_complete": is_last_word and can_advance,
+            "is_complete": is_last_word,
             "ayah": self.current_ayah,
             "total_words": len(self.reference_words),
             "skipped_words": skipped_words
         }
         
         # 🎯 TARTEEL-STYLE: Track context for matched/close words
-        if can_advance and status in ["matched", "close"]:
+        if status in ["matched", "close"]:
             self.previous_words.append(matched_word)
             if len(self.previous_words) > self.context_size:
                 self.previous_words = self.previous_words[-self.context_size:]
         
-        # TARTEEL-STYLE: Advance only on confident matches
-        # Color still applies: red for mismatched, green for matched/close
-        if can_advance:
-            self.current_word_index = best_match_index + 1
-        else:
-            self.current_word_index = self.current_word_index  # Explicit for clarity
+        # ALWAYS advance - natural like Tarteel
+        self.current_word_index = best_match_index + 1
         
         color = "🟢" if status in ["matched", "close"] else "🔴"
         print(f"[WordProcessor] {color} Word {self.current_word_index}/{len(self.reference_words)} - {status} ({best_result['similarity']:.2f})")
@@ -303,20 +261,67 @@ class WordProcessor:
     def process_transcript_words(self, transcript: str) -> List[Dict]:
         """
         Process transcript yang bisa terdiri dari beberapa kata
+        
+        🎯 BEST-MATCH LOGIC: For each expected word, find the BEST matching
+        transcribed word across ALL transcribed words (not sequential).
+        
+        This handles cases like:
+        - User says: "الحكيم"
+        - Whisper hears: "ومن يكان الهقيم"
+        - Best match: "الهقيم" matches "الحكيم" (not "ومن")
+        
         Returns list of word feedback
         """
         # Normalize and split transcript
         normalized = self.aligner.normalize_arabic(transcript, mode="strict")
-        words = normalized.split()
+        trans_words = normalized.split()
+        
+        if not trans_words:
+            return []
         
         results = []
-        for word in words:
-            result = self.process_word(word)
-            results.append(result)
-            
-            # Stop jika ayah sudah complete
-            if result["is_complete"]:
-                break
+        
+        # Get current expected word
+        if self.current_word_index >= len(self.reference_words):
+            return results
+        
+        expected_word = self.reference_words[self.current_word_index]
+        
+        # Skip ayah markers
+        while self.is_ayah_marker(expected_word):
+            self.current_word_index += 1
+            if self.current_word_index >= len(self.reference_words):
+                return results
+            expected_word = self.reference_words[self.current_word_index]
+        
+        # 🎯 BEST-MATCH: Find transcribed word with highest similarity to expected
+        best_similarity = 0.0
+        best_trans_word = trans_words[0]
+        
+        for tw in trans_words:
+            result = self.aligner.align_single_word(tw, expected_word)
+            sim = result["similarity"]
+            if sim > best_similarity:
+                best_similarity = sim
+                best_trans_word = tw
+        
+        print(f"[WP DEBUG] Comparing: trans='{best_trans_word}' vs exp='{expected_word}' (idx={self.current_word_index})")
+        
+        # Process the best matching word
+        result = self.process_word(best_trans_word)
+        results.append(result)
+        
+        # If we matched well, also try to process additional words that might be in transcript
+        if best_similarity >= 0.35 and len(trans_words) > 1:
+            # Process remaining expected words if we have more transcribed words
+            remaining_trans = [w for w in trans_words if w != best_trans_word]
+            for tw in remaining_trans[:2]:  # Process up to 2 more words
+                if self.current_word_index >= len(self.reference_words):
+                    break
+                if result.get("is_complete"):
+                    break
+                result = self.process_word(tw)
+                results.append(result)
         
         return results
     

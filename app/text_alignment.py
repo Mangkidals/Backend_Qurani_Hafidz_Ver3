@@ -94,8 +94,10 @@ def phonetic_char_similarity(char1: str, char2: str) -> float:
 
 def calculate_phonetic_similarity(str1: str, str2: str) -> float:
     """
-    Calculate similarity between two Arabic strings using phonetic matching.
-    This is more tolerant than SequenceMatcher for ASR output.
+    Calculate similarity between two Arabic strings.
+    
+    🔧 STRICT MODE: Uses only SequenceMatcher for accurate comparison.
+    Phonetic boosting was causing false positives (Yasin matching Al-Fatihah).
     """
     if not str1 or not str2:
         return 0.0
@@ -103,37 +105,9 @@ def calculate_phonetic_similarity(str1: str, str2: str) -> float:
     if str1 == str2:
         return 1.0
     
-    # Use dynamic programming for phonetic alignment
-    len1, len2 = len(str1), len(str2)
-    
-    # Edge case: very different lengths suggest low similarity
-    length_ratio = min(len1, len2) / max(len1, len2)
-    if length_ratio < 0.5:
-        # Fall back to standard SequenceMatcher for very different lengths
-        return SequenceMatcher(None, str1, str2).ratio()
-    
-    # Compute phonetic similarity using character-by-character comparison
-    matches = 0
-    partial_matches = 0
-    
-    # Simple approach: compare character by character for similar length strings
-    min_len = min(len1, len2)
-    for i in range(min_len):
-        char_sim = phonetic_char_similarity(str1[i], str2[i])
-        if char_sim == 1.0:
-            matches += 1
-        elif char_sim > 0:
-            partial_matches += char_sim
-    
-    # Calculate weighted similarity
-    total_positions = max(len1, len2)
-    similarity = (matches + partial_matches) / total_positions
-    
-    # Boost score if standard SequenceMatcher also gives high score
-    seq_similarity = SequenceMatcher(None, str1, str2).ratio()
-    
-    # Return the higher of phonetic or sequence matching
-    return max(similarity, seq_similarity)
+    # 🎯 STRICT: Use only SequenceMatcher, no phonetic boosting
+    # This prevents completely different words from getting high similarity
+    return SequenceMatcher(None, str1, str2).ratio()
 
 
 class TextAligner:
@@ -519,11 +493,10 @@ class TextAligner:
             similarity = calculate_phonetic_similarity(trans_norm, exp_norm)
         
         # Determine status based on threshold
-        # 🔧 BALANCED: Not too strict, not too loose
-        # Prevents noise from matching, but tolerant of Whisper errors
-        if similarity >= 0.35:  # 🔧 ACCURACY FIX: More tolerant of Whisper variations
+        # 🔧 STRICT: Prevents wrong surah from matching
+        if similarity >= 0.55:  # Was 0.35 - Too loose!
             status = "correct"
-        elif similarity >= 0.18:  # 🔧 ACCURACY FIX: Wider "close" range for Arabic
+        elif similarity >= 0.35:  # Was 0.18 - Also too loose!
             status = "close"  # Hampir benar, tetap advance, warna hijau
         else:
             status = "incorrect"

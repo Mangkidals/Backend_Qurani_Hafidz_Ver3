@@ -510,7 +510,11 @@ class ReciteWebSocketHandler:
         audio_float = (audio_array.astype(np.float32) / 32768.0).tolist()
         self.session["audio_buffer"].extend(audio_float)
         
-        max_buffer_samples = int(self.sample_rate * self.session.get("max_buffer_duration", 3.0))
+        # 🔧 DEBUG: Log buffer size every 50 chunks
+        if len(self.session["audio_buffer"]) % 8000 == 0:  # Every 0.5s at 16kHz
+            print(f"[AUDIO DEBUG] Buffer: {len(self.session['audio_buffer'])/self.sample_rate:.2f}s")
+        
+        max_buffer_samples = int(self.sample_rate * self.session.get("max_buffer_duration", 10.0))  # 🔧 FIX: Match 4-8s config
         if len(self.session["audio_buffer"]) > max_buffer_samples:
             self.session["audio_buffer"] = self.session["audio_buffer"][-max_buffer_samples:]
         
@@ -530,19 +534,20 @@ class ReciteWebSocketHandler:
         
         buffer_duration = buffer_samples / self.sample_rate
         
-        # 🚀 OPTIMIZED: Increase interval to 0.8s for lighter processing
-        if buffer_duration < 1.0:  # 🔧 ACCURACY FIX: Longer buffer for better Arabic word capture
+        # 🔧 BALANCED: 2-4 seconds buffer
+        # Less = faster response, More = better accuracy
+        if buffer_duration < 2.0:  # Wait for 2s minimum
             return
         
-        # Consume older audio if buffer too large to prevent backlog
-        max_buffer = 1.5  # Max 1.5 seconds in buffer
+        # Cap buffer at 4s to prevent memory issues
+        max_buffer = 4.0
         if buffer_duration > max_buffer:
             excess = int((buffer_duration - max_buffer) * self.sample_rate)
             self.session["audio_buffer"] = self.session["audio_buffer"][excess:]
             buffer_samples = len(self.session["audio_buffer"])
         
-        # Take audio chunk
-        slice_end = min(buffer_samples, int(2.0 * self.sample_rate))  # 🔧 ACCURACY FIX: 2 sec for longer Arabic words
+        # Take audio chunk - 3s for processing
+        slice_end = min(buffer_samples, int(3.0 * self.sample_rate))
         audio_chunk = np.array(self.session["audio_buffer"][:slice_end], dtype=np.float32)
         
         # 🎤 SILERO VAD - Primary speech detection (more accurate than RMS)
@@ -757,10 +762,9 @@ class ReciteWebSocketHandler:
                         return
 
         
-        # 🔧 OPTIMIZED: Consume most of the buffer after successful transcription
-        # Keep minimal overlap to avoid re-processing
-        overlap_keep = int(self.sample_rate * 0.3)  # 🔧 ACCURACY FIX: 300ms overlap for word boundaries
-        self._consume_buffer(max(1, slice_end - overlap_keep))
+        # 🔧 FIX: No overlap - consume entire processed buffer to prevent lag
+        # Old audio was being re-processed causing ayah mismatch
+        self._consume_buffer(slice_end)  # Consume ALL processed audio
     
     def _consume_buffer(self, samples: int):
         """Remove processed samples from buffer"""
