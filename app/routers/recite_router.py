@@ -569,11 +569,19 @@ class ReciteWebSocketHandler:
             self._consume_buffer(slice_end // 2)
             return
         
-        # 🔧 RMS ENERGY MINIMUM - Filter low-energy false positives
-        # Real speech has energy 0.05+, hallucinations often from noise at 0.02-0.04
+        # 🔧 NOISE SUPPRESSION - Filter background static and low-energy noise
+        # Background noise typically at 0.04-0.06, real speech at 0.08+
         energy = vad_result.get('energy_level', 0)
-        if energy < 0.03:  # 🔧 ACCURACY FIX: More lenient for quiet reciters
-            print(f"[SKIP] Low energy ({energy:.4f}) - not real speech")
+        confidence = vad_result.get('confidence', 0)
+        
+        # Require BOTH high energy AND high VAD confidence
+        if energy < 0.07:
+            print(f"[SKIP] Noise floor ({energy:.4f}) - not real speech")
+            self._consume_buffer(slice_end // 2)
+            return
+        
+        if confidence < 0.80:
+            print(f"[SKIP] Low VAD confidence ({confidence:.2f}) - uncertain speech")
             self._consume_buffer(slice_end // 2)
             return
         

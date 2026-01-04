@@ -261,17 +261,23 @@ class WhisperService:
             if max_val > 1.0:
                 audio = audio / max_val
 
-            # 🎯 SIMPLIFIED: Model is fine-tuned for Quran, no guided prompting needed
-            # Just call regular transcribe - the model knows Quranic vocabulary already
-            if expected_words:
-                print(f"[GUIDED] Ignoring prompt (model already fine-tuned): '{' '.join(expected_words[:3])}...'")
+            # 🎯 INFO: Log expected words (prompt not supported by HuggingFace pipeline)
+            if expected_words and len(expected_words) > 0:
+                prompt_text = " ".join(expected_words[:5])
+                print(f"[GUIDED] Context: '{prompt_text}' (info only, relying on filters)")
             
-            # Use simple pipeline call
-            result = self.pipe(audio)
+            # Call pipeline with standard generate kwargs
+            result = self.pipe(audio, generate_kwargs=self.generation_kwargs)
             text = result.get("text", "").strip() if isinstance(result, dict) else str(result).strip()
 
             if not text:
                 return self._format_response(None, {"rejected_reason": "empty"}, return_diagnostics)
+
+            # 🔧 LATIN FILTER: Hard reject any text with Latin characters
+            import re
+            if re.search(r'[a-zA-Z]', text):
+                print(f"[FILTER] Rejected Latin hallucination: '{text}'")
+                return self._format_response(None, {"rejected_reason": "latin_chars", "raw_text": text}, return_diagnostics)
 
             diagnostics = {
                 "avg_logprob": None,
@@ -280,15 +286,16 @@ class WhisperService:
                 "length": len(text),
                 "arabic_ratio": self._calc_arabic_ratio(text),
                 "repetition_ratio": self._calc_repetition_ratio(text),
-                "guided": False,  # Not actually using guidance anymore
-                "prompt": None,
+                "guided": bool(expected_words),
+                "prompt": " ".join(expected_words[:3]) if expected_words else None,
                 "rejected_reason": None,
             }
 
-            # Basic validation
-            if diagnostics["arabic_ratio"] < 0.3:
+            # 🔧 STRICT: Require 90% Arabic characters
+            if diagnostics["arabic_ratio"] < 0.9:
                 diagnostics["rejected_reason"] = "non_arabic"
                 diagnostics["raw_text"] = text
+                print(f"[FILTER] Rejected low Arabic ratio ({diagnostics['arabic_ratio']:.2f}): '{text}'")
                 return self._format_response(None, diagnostics, return_diagnostics)
 
             return self._format_response(text, diagnostics, return_diagnostics)

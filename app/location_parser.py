@@ -74,11 +74,6 @@ class Location:
     def word_index_0based(self) -> int:
         """
         Convert 1-based word to 0-based index for internal processing
-        
-        Returns:
-            - word=0 → index=-1 (before first word)
-            - word=1 → index=0 (first word)
-            - word=2 → index=1 (second word)
         """
         return self.word - 1
     

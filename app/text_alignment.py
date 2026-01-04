@@ -493,11 +493,11 @@ class TextAligner:
             similarity = calculate_phonetic_similarity(trans_norm, exp_norm)
         
         # Determine status based on threshold
-        # 🔧 STRICT: Prevents wrong surah from matching
-        if similarity >= 0.55:  # Was 0.35 - Too loose!
+        # 🔧 TUNED: More tolerant for partial matches (e.g., 'رهيم' vs 'الرحيم')
+        if similarity >= 0.45:  # Was 0.55 - now more tolerant
             status = "correct"
-        elif similarity >= 0.35:  # Was 0.18 - Also too loose!
-            status = "close"  # Hampir benar, tetap advance, warna hijau
+        elif similarity >= 0.30:  # Was 0.35 - now more tolerant
+            status = "close"  # Hampir benar, tetap advance, warna kuning
         else:
             status = "incorrect"
         
